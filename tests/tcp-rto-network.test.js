@@ -3,6 +3,7 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const { spawn } = require("node:child_process");
+const { once } = require("node:events");
 const http = require("node:http");
 const net = require("node:net");
 const path = require("node:path");
@@ -524,6 +525,23 @@ async function openTestConnection(reverse, {
 
 for (const reverse of [false, true]) {
   const direction = reverse ? "reverse" : "outbound";
+  test(`${direction} TCP delivers a final VM reply after the host half-closes`,
+    { skip: process.env.RUN_NETWORK_TESTS !== "1", timeout: 10000 }, async () => {
+      const conn = await openTestConnection(reverse);
+      try {
+        const ended = once(conn.socket, "end");
+        conn.socket.end();
+        const fin = await conn.frames.waitFor((frame) => frame.fin);
+        const payload = Buffer.from("last reply");
+        conn.send({
+          ack: (fin.seq + 1) >>> 0, payload, flags: { ack: true, fin: true },
+        });
+        await conn.frames.waitFor((frame) => frame.ack === 1001 + payload.length + 1);
+        await ended;
+        assert.deepEqual(Buffer.concat(conn.received), payload);
+      } finally { await conn.close(); }
+    });
+
   test(`${direction} TCP forwards a second small write without waiting for the first ACK`,
     { skip: process.env.RUN_NETWORK_TESTS !== "1", timeout: 10000 }, async () => {
       const conn = await openTestConnection(reverse);
@@ -536,6 +554,19 @@ for (const reverse of [false, true]) {
         const second = await conn.frames.waitFor((frame) => frame.payload.toString() === "second", 500);
         assert.equal(second.seq, (first.seq + first.payload.length) >>> 0);
         conn.send({ ack: (second.seq + second.payload.length) >>> 0 });
+      } finally { await conn.close(); }
+    });
+
+  test(`${direction} TCP accepts a new FIN after entirely duplicate data`,
+    { skip: process.env.RUN_NETWORK_TESTS !== "1", timeout: 10000 }, async () => {
+      const conn = await openTestConnection(reverse);
+      try {
+        const payload = Buffer.from("data");
+        conn.send({ payload });
+        await conn.frames.waitFor((frame) => frame.ack === 1005);
+        conn.send({ payload, flags: { ack: true, fin: true } });
+        await conn.frames.waitFor((frame) => frame.ack === 1006 && frame.ackFlag);
+        assert.equal(Buffer.concat(conn.received).toString(), "data");
       } finally { await conn.close(); }
     });
 
@@ -738,6 +769,26 @@ for (const reverse of [false, true]) {
       } finally { await conn.close(); }
     });
 }
+
+test("outbound TCP makes progress when one MSS exceeds the download budget",
+  { skip: process.env.RUN_NETWORK_TESTS !== "1", timeout: 10000 }, async () => {
+    const conn = await openTestConnection(false, {
+      mss: 1460, relayOptions: { RATE_LIMIT_KBPS: "1" },
+    });
+    try {
+      const payload = Buffer.alloc(1460, 0xab);
+      conn.socket.write(payload);
+      const first = await conn.frames.waitFor((frame) => frame.payload.length > 0);
+      assert.equal(first.payload.length, 1024);
+      const ack = (first.seq + first.payload.length) >>> 0;
+      conn.send({ ack });
+      await conn.frames.expectNone((frame) => frame.payload.length > 0, 250);
+      const second = await conn.frames.waitFor((frame) => frame.payload.length > 0);
+      assert.equal(second.seq, ack);
+      assert.deepEqual(Buffer.concat([first.payload, second.payload]), payload);
+      conn.send({ ack: (ack + second.payload.length) >>> 0 });
+    } finally { await conn.close(); }
+  });
 
 test("outbound TCP delivers data on the final handshake ACK without retransmission",
   { skip: process.env.RUN_NETWORK_TESTS !== "1", timeout: 10000 }, async () => {

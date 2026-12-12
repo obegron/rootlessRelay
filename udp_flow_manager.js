@@ -33,6 +33,7 @@ class UDPFlowManager {
     this.now = now;
     this.flows = new Map();
     this.lastFlow = null;
+    this.earliestExpiry = Infinity;
     this.droppedPackets = 0;
     this.sendErrors = 0;
 
@@ -59,8 +60,6 @@ class UDPFlowManager {
     ) {
       key = flowKey(flowInfo);
       flow = this.flows.get(key);
-    } else {
-      key = flow.key;
     }
 
     if (!flow) {
@@ -76,17 +75,23 @@ class UDPFlowManager {
         this.onError(error, flowInfo);
         return false;
       }
+    } else {
+      this.touch(flow);
     }
     this.lastFlow = flow;
 
-    flow.lastSeen = this.now();
     try {
       flow.socket.send(payload, flow.remotePort, flow.remoteIP);
       return true;
     } catch (error) {
-      this.handleFlowError(key, error);
+      this.handleFlowError(flow, error);
       return false;
     }
+  }
+
+  touch(flow) {
+    flow.lastSeen = this.now();
+    this.earliestExpiry = Math.min(this.earliestExpiry, flow.lastSeen + this.idleTimeoutMs);
   }
 
   createFlow(key, flowInfo) {
@@ -95,40 +100,47 @@ class UDPFlowManager {
       ...flowInfo,
       key,
       socket,
-      lastSeen: this.now(),
+      lastSeen: 0,
+      closed: false,
     };
+    this.touch(flow);
     this.flows.set(key, flow);
 
     socket.on("message", (payload, rinfo) => {
       if (
+        flow.closed ||
         rinfo.address !== flow.remoteIP ||
         rinfo.port !== flow.remotePort
       ) return;
 
-      flow.lastSeen = this.now();
+      this.touch(flow);
       try {
         this.onResponse(payload, flow);
       } catch (error) {
         this.onError(error, flow);
       }
     });
-    socket.on("error", (error) => this.handleFlowError(key, error));
+    socket.on("error", (error) => this.handleFlowError(flow, error));
 
     return flow;
   }
 
-  handleFlowError(key, error) {
-    const flow = this.flows.get(key);
-    if (!flow) return;
+  handleFlowError(flow, error) {
+    if (flow.closed) return;
     this.sendErrors++;
+    this.removeFlow(flow.key);
     this.onError(error, flow);
-    this.removeFlow(key);
   }
 
   cleanup(now = this.now()) {
+    // Refreshes and removals can leave this lower bound earlier than necessary.
+    if (now < this.earliestExpiry) return;
+    this.earliestExpiry = Infinity;
     for (const [key, flow] of this.flows) {
       if (now - flow.lastSeen >= this.idleTimeoutMs) {
         this.removeFlow(key);
+      } else {
+        this.earliestExpiry = Math.min(this.earliestExpiry, flow.lastSeen + this.idleTimeoutMs);
       }
     }
   }
@@ -136,6 +148,7 @@ class UDPFlowManager {
   removeFlow(key) {
     const flow = this.flows.get(key);
     if (!flow) return;
+    flow.closed = true;
     this.flows.delete(key);
     if (this.lastFlow === flow) this.lastFlow = null;
     try {

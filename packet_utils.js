@@ -28,13 +28,17 @@ function sumBytes(buf, start, end) {
 // as 32-bit words: one's-complement sums are byte-order independent
 // (RFC 1071 section 2(B)), so the native-order sum is folded and swapped.
 function sumWords(buf, start, end) {
-  const length = end - start;
   const offset = buf.byteOffset + start;
-  if (!LITTLE_ENDIAN || length < 64 || (offset & 3) !== 0) {
+  if (!LITTLE_ENDIAN || end - start < 128 || (offset & 1) !== 0) {
     return sumBytes(buf, start, end);
   }
-  const count = length >>> 2;
-  const words = new Uint32Array(buf.buffer, offset, count);
+  // The 14-byte Ethernet header leaves TCP and UDP two bytes off alignment.
+  // Peel one big-endian word so the rest can use the native 32-bit loop.
+  const prefix = offset & 2;
+  const first = prefix ? (buf[start] << 8) | buf[start + 1] : 0;
+  start += prefix;
+  const count = (end - start) >>> 2;
+  const words = new Uint32Array(buf.buffer, offset + prefix, count);
   let sum = 0;
   for (let k = 0; k < count; k++) {
     const word = words[k];
@@ -42,7 +46,7 @@ function sumWords(buf, start, end) {
   }
   while (sum > 0xffff) sum = (sum & 0xffff) + Math.floor(sum / 0x10000);
   sum = ((sum & 0xff) << 8) | (sum >>> 8);
-  return sum + sumBytes(buf, start + count * 4, end);
+  return first + sum + sumBytes(buf, start + count * 4, end);
 }
 
 function foldChecksum(sum) {
@@ -54,25 +58,43 @@ function internetChecksum(data) {
   return foldChecksum(sumWords(data, 0, data.length));
 }
 
+// Parse directly into the destination, avoiding temporary strings, arrays
+// and buffers when building packets from dotted decimal addresses.
+function writeDottedIPv4(buf, offset, address) {
+  if (typeof address !== "string" || address.length < 7 || address.length > 15) {
+    throw new TypeError(`Invalid IPv4 address: ${address}`);
+  }
+  let pos = 0;
+  for (let part = 0; part < 4; part++) {
+    const start = pos;
+    let value = 0;
+    while (pos < address.length && address.charCodeAt(pos) !== 46) {
+      const digit = address.charCodeAt(pos++) - 48;
+      if (digit < 0 || digit > 9) throw new TypeError(`Invalid IPv4 address: ${address}`);
+      value = value * 10 + digit;
+    }
+    if (pos === start || pos - start > 3 || value > 255 ||
+        (part === 3) !== (pos === address.length)) {
+      throw new TypeError(`Invalid IPv4 address: ${address}`);
+    }
+    buf[offset + part] = value;
+    pos++;
+  }
+}
+
 function ipv4Bytes(address) {
   if (Buffer.isBuffer(address)) {
     if (address.length !== 4) throw new TypeError("IPv4 address must contain four bytes");
     return address;
   }
-  if (typeof address !== "string") {
-    throw new TypeError(`Invalid IPv4 address: ${address}`);
-  }
+  const bytes = Buffer.allocUnsafe(4);
+  writeDottedIPv4(bytes, 0, address);
+  return bytes;
+}
 
-  const parts = address.split(".");
-  const octets = parts.map(Number);
-  if (
-    parts.length !== 4 ||
-    parts.some((part) => !/^\d{1,3}$/.test(part)) ||
-    octets.some((octet) => !Number.isInteger(octet) || octet < 0 || octet > 255)
-  ) {
-    throw new TypeError(`Invalid IPv4 address: ${address}`);
-  }
-  return Buffer.from(octets);
+function writeIPv4Address(buf, offset, address) {
+  if (typeof address === "string") return writeDottedIPv4(buf, offset, address);
+  buf.writeUInt32BE(ipv4Bytes(address).readUInt32BE(0), offset);
 }
 
 function formatIPv4(ipPacket, offset) {
@@ -94,7 +116,7 @@ function parseIPv4Packet(ipPacket) {
 
   const fragmentField = ipPacket.readUInt16BE(6);
   return {
-    packet: ipPacket.subarray(0, totalLength),
+    packet: totalLength === ipPacket.length ? ipPacket : ipPacket.subarray(0, totalLength),
     headerLength,
     totalLength,
     protocol: ipPacket[9],
@@ -148,10 +170,10 @@ function writeIPv4Header(
   buf[offset + 9] = protocol;
   buf[offset + 10] = 0;
   buf[offset + 11] = 0;
-  ipv4Bytes(srcIP).copy(buf, offset + 12);
-  ipv4Bytes(dstIP).copy(buf, offset + 16);
+  writeIPv4Address(buf, offset + 12, srcIP);
+  writeIPv4Address(buf, offset + 16, dstIP);
   buf.writeUInt16BE(
-    foldChecksum(sumWords(buf, offset, offset + 20)),
+    foldChecksum(sumBytes(buf, offset, offset + 20)),
     offset + 10,
   );
 }
@@ -185,7 +207,7 @@ function transportChecksum(ipPacket, protocol, checksumOffset) {
   // checksum word by adding its one's complement (equivalent to subtracting
   // it modulo 0xffff, but never negative) rather than copying or mutating
   // the packet to zero it.
-  let sum = protocol + transportLength + sumWords(ipPacket, 12, 20);
+  let sum = protocol + transportLength + sumBytes(ipPacket, 12, 20);
   sum += (~ipPacket.readUInt16BE(headerLength + checksumOffset)) & 0xffff;
   sum += sumWords(ipPacket, headerLength, ipPacket.length);
   return foldChecksum(sum);

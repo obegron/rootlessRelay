@@ -64,6 +64,20 @@ test("internet checksum explicitly covers even and odd input lengths", () => {
   assert.equal(internetChecksum(odd), 0x210d);
 });
 
+test("Ethernet-aligned checksums include the leading word and trailing bytes", () => {
+  for (const length of [127, 128, 129, 130, 131, 1460, 65535]) {
+    const frame = Buffer.alloc(14 + length + 4, 0xee);
+    const bytes = frame.subarray(14, 14 + length);
+    let sum = 0;
+    for (let i = 0; i < length; i++) {
+      bytes[i] = (i * 13 + 19) & 255;
+      sum += bytes[i] * (i % 2 === 0 ? 256 : 1);
+    }
+    while (sum > 65535) sum = (sum & 65535) + Math.floor(sum / 65536);
+    assert.equal(internetChecksum(bytes), 65535 - sum, `length ${length}`);
+  }
+});
+
 test("buildIPv4Packet creates a valid minimum IPv4 header", () => {
   const payload = Buffer.from("relay payload");
   const packet = buildIPv4Packet(payload, "10.0.2.2", "10.0.2.15", 17, 0x1234);
@@ -211,6 +225,10 @@ test("buildIPv4Packet rejects invalid IPv4 address forms", () => {
     "999.1.1.1",
     "1.2.3.a",
     "1.2.3.",
+    "1.2.3.4.",
+    "0000.1.2.3",
+    "1.2..34",
+    "1.2.3.4\n",
   ]) {
     assert.throws(
       () => buildIPv4Packet(Buffer.alloc(0), address, "10.0.2.15", 6),

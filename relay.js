@@ -36,7 +36,7 @@ const {
 // --- Basic Settings ---
 // ==============================================================================
 
-// RATE_LIMIT_KBPS: Maximum upload/download bandwidth for each VM in kilobytes per second.
+// RATE_LIMIT_KBPS: Maximum TCP download bandwidth for each VM in KiB/s.
 // ENV: RATE_LIMIT_KBPS
 const RATE_LIMIT_KBPS = process.env.RATE_LIMIT_KBPS ? parseInt(process.env.RATE_LIMIT_KBPS, 10) : 1024;
 
@@ -419,6 +419,8 @@ class VMSession {
     this.ws = ws;
     this.transportSocket = transportSocket;
     this.tcpTransportWaiters = new Map();
+    this.rateWaiters = new Map();
+    this.rateTimer = null;
     this.clientIP = clientIP;
     this.vmIP = null;
     this.vmMAC = null;
@@ -749,6 +751,50 @@ class VMSession {
     }, TCP_ACK_DELAY_MS);
   }
 
+  // Both TCP directions have the same receive sequence space. Return true
+  // only when this segment delivers a new FIN to the local stream.
+  receiveTCPSegment(conn, sequence, payload, fin) {
+    if (!payload.length && !fin) return false;
+    const finSequence = (sequence + payload.length) >>> 0;
+    const offset = (sequence - conn.vmSeq) | 0;
+    if (conn.peerFin || offset > 0) {
+      if (!conn.peerFin && payload.length && !conn.receiveBackpressured) {
+        bufferTCPOutOfOrder(conn, sequence, payload, TCP_WINDOW_SIZE);
+      }
+      this.sendTCPAck(conn);
+      return false;
+    }
+
+    // Only trim data already delivered. A FIN following entirely duplicate
+    // payload still consumes its own sequence number at RCV.NXT.
+    let accepted = 0;
+    if (payload.length > -offset) {
+      const data = offset === 0 ? payload : payload.subarray(-offset);
+      if (!this.writeTCPReceiveData(conn, conn.receiveSink, data)) {
+        this.sendTCPAck(conn);
+        return false;
+      }
+      conn.vmSeq = finSequence;
+      accepted = 1;
+      if (conn.vmOutOfOrder.size) {
+        accepted += drainTCPOutOfOrder(conn, (buffered) => {
+          this.writeTCPReceiveData(conn, conn.receiveSink, buffered);
+        });
+      }
+    }
+
+    if (fin && finSequence === conn.vmSeq) {
+      conn.vmSeq = (conn.vmSeq + 1) >>> 0;
+      conn.peerFin = true;
+      conn.state = "CLOSING";
+      this.sendTCPAck(conn);
+      conn.receiveSink.end();
+      return true;
+    }
+    this.scheduleTCPAck(conn, accepted, fin || accepted === 0);
+    return false;
+  }
+
   writeTCPReceiveData(conn, sink, payload) {
     if (!sink?.writable) return false;
     // Coalesce packets received together into one socket writev. Uncork on
@@ -906,6 +952,7 @@ class VMSession {
   abortTCPConnection(connKey, conn, error, sendReset = true) {
     if (this.tcpConnections.get(connKey) !== conn) return;
     conn.state = "CLOSED";
+    this.rateWaiters.delete(conn);
     this.tcpTransportWaiters.delete(conn);
     conn.pacer?.close();
     this.clearDelayedTCPAck(conn);
@@ -931,6 +978,7 @@ class VMSession {
   finishTCPConnection(connKey, conn) {
     if (this.tcpConnections.get(connKey) !== conn) return;
     conn.state = "CLOSED";
+    this.rateWaiters.delete(conn);
     this.tcpTransportWaiters.delete(conn);
     conn.pacer?.close();
     this.clearDelayedTCPAck(conn);
@@ -1225,91 +1273,9 @@ class VMSession {
       }
     }
 
-    if (payload.length > 0) {
-      let effectiveSeq = seqNum >>> 0;
-      let effectivePayload = payload;
-
-      // Check if this is old, already-processed data (a retransmission)
-      if (this.seqLessThan(effectiveSeq, conn.vmSeq)) {
-        const alreadyHave = this.seqDiff(conn.vmSeq, effectiveSeq);
-        if (alreadyHave >= effectivePayload.length) {
-          if (log_level >= LOG_LEVEL_TRACE) {
-            console.log(
-              `[R-TRACE] Ignoring retransmitted packet: seq=${effectiveSeq} but already have up to ${conn.vmSeq}`,
-            );
-          }
-          // Send ACK with current expected sequence number
-          this.scheduleTCPAck(conn, 0, true);
-          return;
-        }
-        // Partial overlap: trim old bytes and keep only new tail.
-        effectivePayload = effectivePayload.slice(alreadyHave);
-        effectiveSeq = conn.vmSeq;
-        if (log_level >= LOG_LEVEL_DEBUG) {
-          console.log(
-            `[R-TRACE] Trimmed overlapping segment, kept ${effectivePayload.length} new bytes`,
-          );
-        }
-      }
-
-      // Check if this is future data (out of order)
-      if (this.seqLessThan(conn.vmSeq, effectiveSeq)) {
-        if (log_level >= LOG_LEVEL_DEBUG) {
-          console.log(
-            `[R-TRACE] Buffering out-of-order packet: seq=${effectiveSeq} expected=${conn.vmSeq}`,
-          );
-        }
-        if (!conn.receiveBackpressured) {
-          bufferTCPOutOfOrder(conn, effectiveSeq, effectivePayload, Math.min(0xffff, TCP_WINDOW_SIZE));
-        }
-        this.scheduleTCPAck(conn, 0, true);
-        return;
-      }
-
-      // If we reach here, seqNum === conn.vmSeq (in-order data)
-      if (log_level >= LOG_LEVEL_TRACE) {
-        console.log(
-          `[R-TRACE-DATA] Writing ${effectivePayload.length} bytes to downstream. Data (first 32 bytes): ${
-            effectivePayload.toString("hex", 0, Math.min(effectivePayload.length, 32))
-          }`,
-        );
-      }
-
-      this.writeTCPReceiveData(conn, conn.downstream, effectivePayload);
-      conn.vmSeq = (conn.vmSeq + effectivePayload.length) >>> 0;
-      let acceptedSegments = 1;
-
-      // Drain any contiguous out-of-order payload that is now in-order.
-      acceptedSegments += drainTCPOutOfOrder(conn, (buffered) => {
-        this.writeTCPReceiveData(conn, conn.downstream, buffered);
-      });
-
-      this.scheduleTCPAck(conn, acceptedSegments);
-    }
-
-    if (FIN) {
-      if (log_level >= LOG_LEVEL_DEBUG) {
-        console.log(
-          `[REVERSE TCP] [${this.vmIP}] FIN received, closing connection ${connKey}`,
-        );
-      }
-
-      const finSequence = (seqNum + payload.length) >>> 0;
-      if (finSequence !== conn.vmSeq) {
-        this.scheduleTCPAck(conn, 0, true);
-        return;
-      }
-      conn.vmSeq = (conn.vmSeq + 1) >>> 0;
-      conn.peerFin = true;
-      conn.state = "CLOSING";
-      conn.downstream.end();
-
-      // Send final ACK for the FIN. This uses the updated vmSeq.
-      this.scheduleTCPAck(conn, 0, true);
-
-      if (conn.finSent && !conn.retransmission.hasOutstanding) {
-        this.finishReverseConnection(connKey, conn);
-      }
+    if (this.receiveTCPSegment(conn, seqNum, payload, FIN) &&
+        conn.finSent && !conn.retransmission.hasOutstanding) {
+      this.finishReverseConnection(connKey, conn);
     }
   }
 
@@ -1574,7 +1540,9 @@ class VMSession {
         console.log(`   Opening connection to ${dstIP}:${dstPort}`);
       }
 
-      const socket = net.connect(dstPort, dstIP, () => {
+      // A host FIN closes only the host-to-VM direction. Keep the write
+      // side available until the VM sends its own FIN.
+      const socket = net.connect({ port: dstPort, host: dstIP, allowHalfOpen: true }, () => {
         if (log_level >= LOG_LEVEL_DEBUG) {
           console.log(`   ✅ Connected to ${dstIP}:${dstPort}`);
         }
@@ -1624,46 +1592,26 @@ class VMSession {
       );
 
       socket.on("data", (data) => {
-        const c = this.tcpConnections.get(connKey);
-        if (!c) return;
+        if (this.tcpConnections.get(connKey) !== conn || conn.state === "CLOSED") return;
         if (log_level >= LOG_LEVEL_DEBUG) {
-          console.log(
-            `   Received ${data.length} bytes from ${dstIP}:${dstPort}`,
-          );
+          console.log(`   Received ${data.length} bytes from ${dstIP}:${dstPort}`);
         }
-        this.enqueueTCPData(c, data, c.socket);
-        this.trySendToVM(connKey, {
-          dstPort,
-          srcPort,
-          dstIP,
-          srcIP,
-        });
+        this.enqueueTCPData(conn, data, socket);
+        this.trySendToVM(connKey);
       });
 
       socket.on("end", () => {
+        if (this.tcpConnections.get(connKey) !== conn || conn.state === "CLOSED") return;
         if (log_level >= LOG_LEVEL_DEBUG) {
           console.log(`   Connection ended: ${dstIP}:${dstPort}`);
         }
-        const c = this.tcpConnections.get(connKey);
-        if (c && c.state !== "CLOSED") {
-          c.pendingFin = true;
-          this.trySendToVM(connKey, {
-            dstPort,
-            srcPort,
-            dstIP,
-            srcIP,
-          });
-        }
+        conn.pendingFin = true;
+        this.trySendToVM(connKey);
       });
 
       socket.on("error", (err) => {
-        if (log_level >= LOG_LEVEL_DEBUG) {
-          console.error(`   ❌ TCP error: ${err.message}`);
-        }
-        const c = this.tcpConnections.get(connKey);
-        if (c) {
-          this.abortTCPConnection(connKey, c, err);
-        }
+        // abortTCPConnection checks identity in case the tuple was reused.
+        this.abortTCPConnection(connKey, conn, err);
       });
 
       socket.on("drain", () => {
@@ -1775,91 +1723,12 @@ class VMSession {
         return;
       }
       if (windowChanged) conn.dupAckCount = 0;
-      this.trySendToVM(connKey, { dstPort, srcPort, dstIP, srcIP });
+      this.trySendToVM(connKey);
     }
 
-    if (payload.length > 0) {
-      let effectiveSeq = seqNum >>> 0;
-      let effectivePayload = payload;
-      const expected = conn.vmSeq;
-
-      if (effectiveSeq === expected) {
-        // Perfect - expected sequence
-        conn.vmSeq = (effectiveSeq + effectivePayload.length) >>> 0;
-      } else if (this.seqLessThan(effectiveSeq, expected)) {
-        const alreadyHave = this.seqDiff(expected, effectiveSeq);
-        if (alreadyHave >= effectivePayload.length) {
-          // Old data - full retransmission
-          if (log_level >= LOG_LEVEL_DEBUG) {
-            console.log(`   🔄 Retransmission from VM`);
-          }
-          this.scheduleTCPAck(conn, 0, true);
-          return;
-        }
-        // Partial overlap with new tail.
-        effectivePayload = effectivePayload.slice(alreadyHave);
-        effectiveSeq = expected;
-        conn.vmSeq = (effectiveSeq + effectivePayload.length) >>> 0;
-        if (log_level >= LOG_LEVEL_DEBUG) {
-          console.log(`   ✂️ Trimmed overlapping segment, forwarding ${effectivePayload.length}B new tail`);
-        }
-      } else {
-        // Future sequence number - out of order
-        if (log_level >= LOG_LEVEL_DEBUG) {
-          console.log(
-            `   ⚠ Out of order from VM (seq=${effectiveSeq}, expected=${expected})`,
-          );
-        }
-        if (!conn.receiveBackpressured) {
-          bufferTCPOutOfOrder(conn, effectiveSeq, effectivePayload, Math.min(0xffff, TCP_WINDOW_SIZE));
-        }
-        this.scheduleTCPAck(conn, 0, true);
-        return;
-      }
-
-      // Forward payload to real socket
-      if (conn.socket && conn.socket.writable) {
-        if (log_level >= LOG_LEVEL_DEBUG) {
-          console.log(
-            `   📤 Forwarding ${effectivePayload.length} bytes to ${dstIP}:${dstPort}`,
-          );
-        }
-        this.writeTCPReceiveData(conn, conn.socket, effectivePayload);
-      }
-      let acceptedSegments = 1;
-
-      // Drain any contiguous out-of-order payload that is now in-order.
-      acceptedSegments += drainTCPOutOfOrder(conn, (buffered) => {
-        if (conn.socket && conn.socket.writable) {
-          this.writeTCPReceiveData(conn, conn.socket, buffered);
-        }
-      });
-
-      this.scheduleTCPAck(conn, acceptedSegments);
-    }
-
-    if (FIN) {
-      if (log_level >= LOG_LEVEL_DEBUG) {
-        console.log(`   Closing (FIN): ${connKey}`);
-      }
-
-      const finSequence = (seqNum + payload.length) >>> 0;
-      if (finSequence !== conn.vmSeq) {
-        this.scheduleTCPAck(conn, 0, true);
-        return;
-      }
-      conn.vmSeq = (conn.vmSeq + 1) >>> 0;
-
-      // Send ACK for the FIN.
-      this.scheduleTCPAck(conn, 0, true);
-
-      conn.peerFin = true;
-      conn.state = "CLOSING";
-      if (conn.socket) conn.socket.end();
-      if (conn.finSent && !conn.retransmission.hasOutstanding) {
-        this.finishTCPConnection(connKey, conn);
-      }
-      return;
+    if (this.receiveTCPSegment(conn, seqNum, payload, FIN) &&
+        conn.finSent && !conn.retransmission.hasOutstanding) {
+      this.finishTCPConnection(connKey, conn);
     }
   }
 
@@ -1867,15 +1736,6 @@ class VMSession {
     // Handle 32-bit unsigned integer wrap-around
     const diff = (a - b) >>> 0;
     return diff > 0x7FFFFFFF;
-  }
-
-  seqLessThanOrEqual(a, b) {
-    return a === b || this.seqLessThan(a, b);
-  }
-
-  seqDiff(a, b) {
-    const diff = (a - b) >>> 0;
-    return diff > 0x7FFFFFFF ? 0 : diff;
   }
 
   bumpReverseConnActivity(connKey) {
@@ -1931,6 +1791,21 @@ class VMSession {
     return blocked;
   }
 
+  // One wakeup per VM at the next budget expiry. A connection that
+  // exhausts the new budget rejoins the queue behind the other waiters.
+  scheduleRateWakeup() {
+    if (this.rateTimer !== null || !this.rateWaiters.size) return;
+    this.rateTimer = setTimeout(() => {
+      this.rateTimer = null;
+      for (const [conn, resume] of this.rateWaiters) {
+        if (this.rateLimiter.usage >= this.rateLimiter.maxBytes) break;
+        this.rateWaiters.delete(conn);
+        resume();
+      }
+      this.scheduleRateWakeup();
+    }, this.rateLimiter.nextExpiryDelayMs);
+  }
+
   drainTCPToVM(conn, {
     isCurrent,
     resume,
@@ -1944,6 +1819,10 @@ class VMSession {
     conn.retransmission.setPersist(conn.vmWindow === 0 && (
       conn.retransmission.hasOutstanding || conn.sendQueueBytes > 0 || conn.pendingFin
     ));
+    if (rateLimited && this.rateWaiters.has(conn)) {
+      conn.sending = false;
+      return;
+    }
 
     while (true) {
       if (!isCurrent()) {
@@ -1969,15 +1848,19 @@ class VMSession {
         ? 0
         : Math.max(0, sendLimit - inFlightBytes);
       const MSS = this.tcpMss(conn);
-      const toSend = Math.min(MSS, conn.sendQueueBytes, available);
+      let toSend = Math.min(MSS, conn.sendQueueBytes, available);
       if (toSend <= 0) {
         conn.sending = false;
         return;
       }
-      if (rateLimited && !this.rateLimiter.tryConsume(toSend)) {
-        conn.sending = false;
-        setTimeout(resume, 20);
-        return;
+      if (rateLimited) {
+        toSend = this.rateLimiter.consumeUpTo(toSend);
+        if (!toSend) {
+          conn.sending = false;
+          this.rateWaiters.set(conn, resume);
+          this.scheduleRateWakeup();
+          return;
+        }
       }
 
       const chunk = takeQueuedBytes(conn.sendQueue, toSend);
@@ -2036,18 +1919,19 @@ class VMSession {
     this.sendTrackedTCP(conn, Buffer.alloc(0), { fin: true, ack: true });
   }
 
-  trySendToVM(connKey, info) {
+  trySendToVM(connKey) {
     const conn = this.tcpConnections.get(connKey);
     if (
       !conn ||
       conn.sending ||
       conn.pacer.blocked ||
-      conn.state === "SYN_SENT"
+      conn.state === "SYN_SENT" ||
+      conn.state === "CLOSED"
     ) return;
 
     this.drainTCPToVM(conn, {
       isCurrent: () => this.tcpConnections.get(connKey) === conn,
-      resume: () => this.trySendToVM(connKey, info),
+      resume: () => this.trySendToVM(connKey),
       source: conn.socket,
       maybeFin: () => this.maybeSendTCPFin(connKey, conn),
       rateLimited: true,
@@ -2641,6 +2525,9 @@ class VMSession {
     }
     this.tcpConnections.clear();
     this.tcpTransportWaiters.clear();
+    this.rateWaiters.clear();
+    clearTimeout(this.rateTimer);
+    this.rateTimer = null;
 
     for (const [key, conn] of this.reverseTcpConnections) {
       conn.pacer?.close();
@@ -2793,7 +2680,7 @@ async function startTcpForward(rule) {
   }
 
   const bindAddress = rule.bind_address || '0.0.0.0';
-  const server = net.createServer(async (localSocket) => {
+  const server = net.createServer({ allowHalfOpen: true }, async (localSocket) => {
     // Disable Nagle's algorithm for this socket.
     // This is crucial for responsive interactive sessions like SSH,
     // preventing delays by sending small packets immediately.
@@ -2826,6 +2713,12 @@ async function startTcpForward(rule) {
       // Pipe data between the local client and the VM
       localSocket.pipe(upstream);
       downstream.pipe(localSocket);
+
+      // A normal downstream end flushes the reply through pipe(). An
+      // aborted VM stream must also release a half-open client socket.
+      downstream.on("close", () => {
+        if (!downstream.readableEnded) localSocket.destroy();
+      });
 
       localSocket.on("close", () => {
         console.log(

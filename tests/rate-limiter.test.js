@@ -4,6 +4,29 @@ const test = require("node:test");
 const assert = require("node:assert/strict");
 const { SlidingWindowRateLimiter } = require("../rate_limiter");
 
+test("partial TCP grants use the remaining budget and wake at the oldest expiry", () => {
+  let now = 0;
+  const limiter = new SlidingWindowRateLimiter(1024, 1000, () => now);
+  assert.equal(limiter.nextExpiryDelayMs, 0);
+  assert.equal(limiter.consumeUpTo(400), 400);
+  now = 150;
+  assert.equal(limiter.consumeUpTo(1460), 624);
+  assert.equal(limiter.consumeUpTo(1), 0);
+  assert.equal(limiter.nextExpiryDelayMs, 850);
+  now = 999;
+  assert.equal(limiter.consumeUpTo(1), 0);
+  assert.equal(limiter.nextExpiryDelayMs, 1);
+  now = 1000;
+  assert.equal(limiter.consumeUpTo(1460), 400);
+  assert.equal(limiter.nextExpiryDelayMs, 150);
+  assert.equal(limiter.usage, 1024);
+  now = 2000;
+  assert.equal(limiter.consumeUpTo(1460), 1024);
+  assert.equal(limiter.tryConsume(1), false);
+  assert.throws(() => limiter.consumeUpTo(-1), /non-negative/);
+  assert.throws(() => limiter.consumeUpTo(0.5), /integer/);
+});
+
 test("sliding window limiter accepts bytes up to its exact limit", () => {
   let now = 1000;
   const limiter = new SlidingWindowRateLimiter(100, 1000, () => now);

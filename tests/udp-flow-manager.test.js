@@ -194,3 +194,26 @@ test("UDP flow manager reports socket creation failure without throwing", (t) =>
   assert.equal(errors[0].error.message, "descriptor limit");
   assert.equal(manager.sendErrors, 1);
 });
+
+test("late socket events leave a replacement flow active", (t) => {
+  const { manager, sockets, errors, responses } = makeManager();
+  t.after(() => manager.close());
+  const flow = {
+    vmIP: "10.0.2.15",
+    vmPort: 40000,
+    remoteIP: "192.0.2.1",
+    remotePort: 53,
+  };
+  const packet = Buffer.alloc(1);
+  manager.send(packet, flow);
+  sockets[0].emit("error", new Error("socket failed"));
+  manager.send(packet, flow);
+  const remote = { address: flow.remoteIP, port: flow.remotePort };
+  sockets[0].emit("message", packet, remote);
+  sockets[0].emit("error", new Error("late error"));
+  sockets[1].emit("message", packet, remote);
+  assert.equal(errors.length, 1);
+  assert.equal(responses.length, 1);
+  assert.equal(responses[0].flow.socket, sockets[1]);
+  assert.equal(manager.size, 1);
+});

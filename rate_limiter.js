@@ -25,7 +25,28 @@ class SlidingWindowRateLimiter {
     const now = this.now();
     this.prune(now);
     if (this.totalBytes + bytes > this.maxBytes) return false;
+    this.record(bytes, now);
+    return true;
+  }
 
+  // TCP can split a segment to use the remaining whole-byte budget.
+  consumeUpTo(bytes) {
+    if (!Number.isSafeInteger(bytes) || bytes < 0) {
+      throw new TypeError("bytes must be a non-negative integer");
+    }
+    const now = this.now();
+    this.prune(now);
+    const granted = Math.min(bytes, Math.floor(this.maxBytes - this.totalBytes));
+    this.record(granted, now);
+    return granted;
+  }
+
+  get nextExpiryDelayMs() {
+    const first = this.entries[this.head];
+    return first ? Math.max(0, first.timestamp + this.windowMs - this.now()) : 0;
+  }
+
+  record(bytes, now) {
     if (bytes > 0) {
       // Date.now has millisecond precision. Bytes accepted at the same
       // timestamp expire together, so one entry preserves the exact limit.
@@ -34,7 +55,6 @@ class SlidingWindowRateLimiter {
       else this.entries.push({ timestamp: now, bytes });
       this.totalBytes += bytes;
     }
-    return true;
   }
 
   prune(now = this.now()) {

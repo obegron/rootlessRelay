@@ -20,7 +20,7 @@ for (let a = 0; a < 256; a++) {
   check(pu.internetChecksum(Buffer.from([a])) === refChecksum([a]), `1-byte ${a}`); n++;
   for (let b = 0; b < 256; b++) { check(pu.internetChecksum(Buffer.from([a, b])) === refChecksum([a, b]), `2-byte ${a},${b}`); n++; }
 }
-// Randomised across lengths straddling the 8-byte, 64-byte (32-bit path) thresholds, all alignments, extremes.
+// Randomised across lengths straddling the 8-byte, 128-byte (32-bit path) thresholds, all alignments, extremes.
 for (let i = 0; i < 40000; i++) {
   const len = i < 20000 ? Math.floor(r() * 200) : Math.floor(r() * 9000);
   const align = i % 4, pad = i % 3;

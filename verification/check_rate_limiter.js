@@ -8,6 +8,8 @@ const ACTIONS = ["c0", "c1", "c2", "c3", "c5", "t0", "t1", "t2", "t3", "t5"];
 function run(seq) {
   let now = 1000;
   const lim = new SlidingWindowRateLimiter(MAX, WIN, () => now);
+  const partial = new SlidingWindowRateLimiter(MAX, WIN, () => now);
+  const partialLog = [];
   const log = []; // accepted (timestamp, bytes)
   const ctx = () => seq.join(" ");
   for (const a of seq) {
@@ -18,6 +20,12 @@ function run(seq) {
       const ok = lim.tryConsume(b);
       check(ok === (ref + b <= MAX), `tryConsume(${b}) = ${ok}, reference usage ${ref}`, ctx);
       if (ok) log.push({ t: now, b });
+      const used = partialLog.filter((e) => e.t > now - WIN).reduce((s, e) => s + e.b, 0);
+      const granted = Math.min(b, MAX - used);
+      check(partial.consumeUpTo(b) === granted, "incorrect partial grant", ctx);
+      if (granted) partialLog.push({ t: now, b: granted });
+      const first = partialLog.find((e) => e.t > now - WIN);
+      check(partial.nextExpiryDelayMs === (first ? first.t + WIN - now : 0), "incorrect wakeup delay", ctx);
     }
     const usage = log.filter((e) => e.t > now - WIN).reduce((s, e) => s + e.b, 0);
     check(lim.usage === usage, `usage ${lim.usage} != ${usage}`, ctx);
