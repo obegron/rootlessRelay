@@ -8,12 +8,12 @@ A WebSocket based VPN/proxy relay for virtual machines.
 - **Dynamic IP Allocation:** Built-in DHCP-like server to automatically assign IP
   addresses to virtual machines.
 - **VM-to-VM Networking:** Allows virtual machines on the same relay to communicate
-  communicate with each other (configurable).
+  with each other (configurable).
 - **Admin Interface:** A web-based UI to monitor active sessions and manage
   proxy rules.
 - **HTTP Proxying:** Reverse proxy functionality to expose services from VMs to
   the host network.
-- **Rate Limiting:** Configurable bandwidth limits for each connected VM.
+- **Rate Limiting:** TCP downloads share a configurable limit per VM.
 - **TCP Loss Recovery:** Fast retransmit plus backed-off retransmission timeouts
   for handshakes, data, and connection teardown in both relay directions.
 - **TCP Flow Recovery:** Overlapping receive ranges are deduplicated, and
@@ -64,6 +64,14 @@ These default values can be overridden by setting corresponding environment vari
 | `ADMIN_BIND_ADDRESS` | IP address for the admin interface to bind to.             | `127.0.0.1`                |
 | `PROXY_PORT`         | Port for the HTTP reverse proxy server.                    | `8080`                     |
 | `PROXY_BIND_ADDRESS` | IP address for the reverse proxy to bind to.               | `127.0.0.1`                |
+
+### Upgrading from 0.6.1
+
+- Set `LOG_LEVEL=1` if you need the previous debug output. The new default
+  is `0` to avoid logging every packet.
+- Keep `TCP_WINDOW_SIZE` at or below 65535. Larger values prevent startup.
+- Send admin rule and nickname updates with `Content-Type: application/json`
+  and a request body of at most 64 KiB.
 
 ## How to use
 
@@ -132,6 +140,13 @@ The server will start, and you can see log output in your console.
 ### 4. Admin UI
 
 The project includes a simple web-based admin UI. By default, it's available at `http://localhost:8001`.
+
+## Testing from a source checkout
+
+Run `npm ci`, then `npm test` for the unit suite. Run `npm run test:network`
+on a host that allows loopback sockets to test TCP and UDP forwarding.
+Run `npm run verify` for the model checks. The [verification guide](verification/README.md)
+explains how to enable the optional Z3 proofs.
 
 ## IP-stack choke test
 

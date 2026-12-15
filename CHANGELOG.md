@@ -1,8 +1,16 @@
 # Changelog
 
-## Unreleased
+## 0.6.2 — 2026-12-15
 
 ### Fixed
+
+- TCP downloads keep moving even when the per-VM limit is smaller than
+  one full segment. The relay splits the segment to fit the remaining budget.
+- Both outbound TCP and port forwards deliver the VM's final reply after the
+  host stops sending. A FIN following retransmitted data is now acknowledged
+  even if all the data was already received.
+- Late socket events from closed TCP and UDP flows no longer interfere with
+  new connections that reuse the same addresses and ports.
 
 - A malformed admin API request body no longer crashes the relay. Rule and
   nickname requests are validated, limited to 64 KiB, and must use
@@ -44,6 +52,12 @@
   `TCP_RTO_GIVE_UP_MS` are exhausted.
 
 ### Performance
+
+- Each VM uses one timer to resume rate-limited downloads as bandwidth
+  becomes available, replacing repeated polling per connection.
+- UDP cleanup skips scanning the flow table until a flow could expire.
+- Packet construction writes IPv4 addresses directly into the frame and
+  uses 32-bit checksum reads even after a 14-byte Ethernet header.
 
 - Outgoing frames are built in a single buffer instead of three, with one
   payload copy per segment.
