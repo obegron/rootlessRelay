@@ -65,6 +65,15 @@ These default values can be overridden by setting corresponding environment vari
 | `PROXY_PORT`         | Port for the HTTP reverse proxy server.                    | `8080`                     |
 | `PROXY_BIND_ADDRESS` | IP address for the reverse proxy to bind to.               | `127.0.0.1`                |
 
+### Upgrading from 0.6.2
+
+- `POST /api/rules` answers after the port forward's listeners are bound. A
+  port that cannot be bound now returns 409 (in use) or 400 and creates no
+  rule, where 0.6.2 returned 201 and only logged the error. Code that checked
+  the port itself before or after creating a rule can rely on the status.
+- A port forward logs one `[PORT FORWARD]` line when it starts listening,
+  instead of one `[TCP PROXY]` or `[UDP PROXY]` line per protocol.
+
 ### Upgrading from 0.6.1
 
 - Set `LOG_LEVEL=1` if you need the previous debug output. The new default
@@ -140,6 +149,28 @@ The server will start, and you can see log output in your console.
 ### 4. Admin UI
 
 The project includes a simple web-based admin UI. By default, it's available at `http://localhost:8001`.
+
+### 5. Admin API and embedding
+
+Port forwards are managed with the admin API:
+
+- `POST /api/rules` with `Content-Type: application/json` and a rule such as
+  `{"type":"port","vm":"10.0.2.15","port":22,"protocols":["tcp"],"host_port":2222,"bind_address":"127.0.0.1"}`.
+  `host_port: 0` uses any free port. The response is sent after the listeners
+  are bound and holds the bound `host_port`. A port that cannot be bound
+  returns 409 (in use) or 400, and no rule is created. An array of up to 256
+  rules creates them all or none.
+- `DELETE /api/rules/<id>` removes a rule. `GET /api/rules` and
+  `GET /api/sessions` list rules and connected VMs.
+
+A program that starts the relay with `child_process.fork()` gets these
+messages on the IPC channel and does not need to poll:
+
+| Message | When |
+| --- | --- |
+| `{ type: "ready", wsPort, adminPort, proxyPort }` | Every server is listening. The ports are the bound ones, so `WS_PORT=0`, `ADMIN_PORT=0` and `PROXY_PORT=0` pick free ports. |
+| `{ type: "vm-ip", sessionId, vmIP, vmMAC }` | A connected VM was given an IP address. |
+| `{ type: "vm-ip-released", sessionId, vmIP }` | That address was released. |
 
 ## Testing from a source checkout
 

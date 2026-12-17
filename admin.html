@@ -375,7 +375,7 @@
         </div>
         <div class="form-group">
           <label for="host_port">Local Port:</label>
-          <input type="text" id="host_port" class="catppuccin-input" placeholder="e.g., 4445">
+          <input type="text" id="host_port" class="catppuccin-input" placeholder="e.g., 4445 (blank = any free port)">
         </div>
         <div class="form-group">
           <label for="bind_address">Bind Address:</label>
@@ -531,20 +531,10 @@
           alert('Please select at least one protocol (TCP or UDP).');
           return;
         }
-        const hostPort = parseInt(document.getElementById('host_port').value);
-
-        // Fetch existing rules to check for duplicates
-        const existingRulesResponse = await fetch('/api/rules');
-        const existingRules = await existingRulesResponse.json();
-
-        const isDuplicatePort = existingRules.some(rule =>
-          rule.type === 'port' && rule.host_port === hostPort
-        );
-
-        if (isDuplicatePort) {
-          showToaster(`A port forward rule already exists for local port ${hostPort}.`, true);
-          return;
-        }
+        // A blank local port lets the relay pick a free one. The server
+        // rejects ports that are already forwarded or cannot be bound.
+        const hostPortText = document.getElementById('host_port').value.trim();
+        const hostPort = hostPortText === '' ? 0 : parseInt(hostPortText);
 
         rule = {
           type: 'port',
@@ -573,6 +563,9 @@
       if (!response.ok) {
         const { error } = await response.json().catch(() => ({}));
         showToaster(error || `Failed to add rule (HTTP ${response.status}).`, true);
+      } else if (rule.type === 'port' && rule.host_port === 0) {
+        const created = await response.json();
+        showToaster(`Forwarding local port ${created.host_port}.`);
       }
       loadRules();
     });

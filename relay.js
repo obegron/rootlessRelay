@@ -16,6 +16,17 @@ const { SlidingWindowRateLimiter } = require("./rate_limiter");
 const { TCPPacer, VALID_MODES } = require("./tcp_pacer");
 const { TCPRetransmissionQueue } = require("./tcp_retransmission");
 const { UDPFlowManager } = require("./udp_flow_manager");
+const { bindPortForward } = require("./port_allocator");
+
+// When the relay runs under child_process.fork(), it reports events over the
+// IPC channel so the launcher does not have to poll the admin API:
+//   { type: "ready", wsPort, adminPort, proxyPort }  every server is listening
+//   { type: "vm-ip", sessionId, vmIP, vmMAC }         a VM was given an IP
+//   { type: "vm-ip-released", sessionId, vmIP }       that IP was released
+// Ports are the bound ones, so a launcher can pass port 0 for any free port.
+function notifyParent(message) {
+  if (process.send && process.connected) process.send(message);
+}
 const {
   buildIPv4Packet,
   internetChecksum,
@@ -320,6 +331,7 @@ function allocateIP(mac, session) {
       usedIPs.add(octet);
       session.vmIP = preferred;
       ipToSession.set(preferred, session);
+      notifyParent({ type: "vm-ip", sessionId: session.sessionId, vmIP: preferred, vmMAC: mac });
       return preferred;
     }
   }
@@ -332,6 +344,7 @@ function allocateIP(mac, session) {
       session.vmIP = ip;
       ipToSession.set(ip, session);
       console.log(`📋 Allocated ${ip} to MAC ${mac}`);
+      notifyParent({ type: "vm-ip", sessionId: session.sessionId, vmIP: ip, vmMAC: mac });
       return ip;
     }
   }
@@ -346,6 +359,21 @@ function releaseIP(session) {
   usedIPs.delete(Number(ip.slice(SUBNET_PREFIX.length)));
   session.vmIP = null;
   console.log(`🔓 Released ${ip}`);
+  notifyParent({ type: "vm-ip-released", sessionId: session.sessionId, vmIP: ip });
+}
+
+// Sends "ready" once the WebSocket, admin and proxy servers all listen.
+const listeningPorts = {};
+function serverListening(name, port) {
+  listeningPorts[name] = port;
+  if ("ws" in listeningPorts && "admin" in listeningPorts && "proxy" in listeningPorts) {
+    notifyParent({
+      type: "ready",
+      wsPort: listeningPorts.ws,
+      adminPort: listeningPorts.admin,
+      proxyPort: listeningPorts.proxy,
+    });
+  }
 }
 
 let wss;
@@ -364,10 +392,13 @@ if (ENABLE_WSS) {
     maxPayload: MAX_ETHERNET_IPV4_FRAME_SIZE,
   });
 
-  httpsServer.listen(WS_PORT, WS_BIND_ADDRESS);
-  console.log(
-    `Secure WebSocket (WSS) VPN server, visit https://${WS_BIND_ADDRESS}:${WS_PORT} and trust your certificate`,
-  );
+  httpsServer.listen(WS_PORT, WS_BIND_ADDRESS, () => {
+    const { port } = httpsServer.address();
+    console.log(
+      `Secure WebSocket (WSS) VPN server, visit https://${WS_BIND_ADDRESS}:${port} and trust your certificate`,
+    );
+    serverListening("ws", port);
+  });
 } else {
   wss = new WebSocket.Server({
     port: WS_PORT,
@@ -375,7 +406,11 @@ if (ENABLE_WSS) {
     perMessageDeflate: false,
     maxPayload: MAX_ETHERNET_IPV4_FRAME_SIZE,
   });
-  console.log(`WebSocket VPN server listening on ${WS_BIND_ADDRESS}:${WS_PORT}`);
+  wss.once("listening", () => {
+    const { port } = wss.address();
+    console.log(`WebSocket VPN server listening on ${WS_BIND_ADDRESS}:${port}`);
+    serverListening("ws", port);
+  });
 }
 
 console.log(
@@ -423,6 +458,7 @@ class VMSession {
     this.rateTimer = null;
     this.clientIP = clientIP;
     this.vmIP = null;
+    this.sessionId = null; // set by the WebSocket connection handler
     this.vmMAC = null;
     this.vmMACBytes = null;
     this.bytesSent = 0;
@@ -2572,6 +2608,7 @@ wss.on("connection", (ws, req) => {
 
   const session = new VMSession(ws, clientIP, req.socket);
   const sessionId = crypto.randomUUID();
+  session.sessionId = sessionId;
   activeSessions.set(sessionId, session);
 
   ws.on("message", (data, isBinary) => {
@@ -2621,10 +2658,14 @@ const path = require("path");
 // Admin server
 let nextRuleId = 1;
 const proxyRules = [];
+// Next gateway-side source port for port-forward connections into a VM
+// (used by VMSession.createTCPConnection).
 let nextProxyPort = 30000;
 const runningTcpProxies = new Map();
 const runningUdpProxies = new Map();
 const udpProxySockets = new Map();
+// "tcp:<port>" / "udp:<port>" for every port rule that is bound or binding.
+const claimedHostPorts = new Set();
 
 function stopTcpForward(ruleId) {
   if (runningTcpProxies.has(ruleId)) {
@@ -2649,15 +2690,6 @@ function stopUdpForward(ruleId) {
   }
 }
 
-function startPortForward(rule) {
-  if (rule.protocols.includes("tcp")) {
-    startTcpForward(rule);
-  }
-  if (rule.protocols.includes("udp")) {
-    startUdpForward(rule);
-  }
-}
-
 function stopPortForward(rule) {
   if (rule.protocols.includes("tcp")) {
     stopTcpForward(rule.id);
@@ -2667,20 +2699,51 @@ function stopPortForward(rule) {
   }
 }
 
-async function startTcpForward(rule) {
-  if (runningTcpProxies.has(rule.id)) {
-    console.log(`[TCP PROXY] Proxy for rule ${rule.id} already running.`);
-    return;
+// Binds every listener a port rule needs and resolves with the bound port
+// only after all of them are listening. host_port 0 lets the kernel pick a
+// free port. On failure nothing stays bound and the error is rethrown.
+async function startPortForward(rule) {
+  const bindAddress = rule.bind_address || "0.0.0.0";
+  const { port, tcpServer, udpSocket } = await bindPortForward({
+    protocols: rule.protocols,
+    port: rule.host_port,
+    host: bindAddress,
+    createTcpServer: () => createTcpForwardServer(rule, bindAddress),
+    createUdpSocket: () => createUdpForwardSocket(rule),
+  });
+  rule.host_port = port;
+  if (tcpServer) {
+    tcpServer.on("error", (err) => {
+      console.error(
+        `[TCP PROXY] Server error on port ${rule.host_port}: ${err.message}`,
+      );
+    });
+    runningTcpProxies.set(rule.id, tcpServer);
   }
+  if (udpSocket) {
+    udpSocket.on("error", (err) => {
+      console.error(
+        `[UDP PROXY] Server error on port ${rule.host_port}: ${err.message}`,
+      );
+      stopUdpForward(rule.id);
+    });
+    runningUdpProxies.set(rule.id, udpSocket);
+    udpProxySockets.set(rule.id, udpSocket);
+  }
+  console.log(
+    `[PORT FORWARD] ${rule.protocols.join("+").toUpperCase()} listening on ${bindAddress}:${port} -> ${rule.vm}:${rule.port}`,
+  );
+  return port;
+}
 
+function createTcpForwardServer(rule, bindAddress) {
   if (log_level >= LOG_LEVEL_DEBUG) {
     console.log(
       `[TCP PROXY] Starting proxy for rule ${rule.id}: host port ${rule.host_port} -> ${rule.vm}:${rule.port}`,
     );
   }
 
-  const bindAddress = rule.bind_address || '0.0.0.0';
-  const server = net.createServer({ allowHalfOpen: true }, async (localSocket) => {
+  return net.createServer({ allowHalfOpen: true }, async (localSocket) => {
     // Disable Nagle's algorithm for this socket.
     // This is crucial for responsive interactive sessions like SSH,
     // preventing delays by sending small packets immediately.
@@ -2755,25 +2818,9 @@ async function startTcpForward(rule) {
       localSocket.end();
     }
   });
-
-  server.listen(rule.host_port, bindAddress, () => {
-    console.log(`[TCP PROXY] Server listening on ${bindAddress}:${rule.host_port}`);
-    runningTcpProxies.set(rule.id, server);
-  });
-
-  server.on("error", (err) => {
-    console.error(
-      `[TCP PROXY] Server error on port ${rule.host_port}: ${err.message}`,
-    );
-  });
 }
 
-async function startUdpForward(rule) {
-  if (runningUdpProxies.has(rule.id)) {
-    console.log(`[UDP PROXY] Proxy for rule ${rule.id} already running.`);
-    return;
-  }
-
+function createUdpForwardSocket(rule) {
   if (log_level >= LOG_LEVEL_DEBUG) {
     console.log(
       `[UDP PROXY] Starting proxy for rule ${rule.id}: host port ${rule.host_port} -> ${rule.vm}:${rule.port}`,
@@ -2781,15 +2828,6 @@ async function startUdpForward(rule) {
   }
 
   const hostSocket = dgram.createSocket("udp4");
-
-  hostSocket.on("error", (err) => {
-    console.error(
-      `[UDP PROXY] Server error on port ${rule.host_port}: ${err.message}`,
-    );
-    hostSocket.close();
-    stopUdpForward(rule.id);
-  });
-
   hostSocket.on("message", (msg, rinfo) => {
     const targetSession = ipToSession.get(rule.vm);
     if (!targetSession) {
@@ -2809,14 +2847,7 @@ async function startUdpForward(rule) {
     targetSession.forwardUdpPacket(msg, rule.port, rinfo, rule.id);
   });
 
-  const bindAddress = rule.bind_address || '0.0.0.0';
-  hostSocket.bind(rule.host_port, bindAddress, () => {
-    console.log(
-      `[UDP PROXY] Server listening on ${bindAddress}:${rule.host_port}`,
-    );
-    runningUdpProxies.set(rule.id, hostSocket);
-    udpProxySockets.set(rule.id, hostSocket);
-  });
+  return hostSocket;
 }
 
 const ADMIN_MAX_BODY_BYTES = 64 * 1024;
@@ -2830,7 +2861,7 @@ function sendAdminError(res, status, message) {
 // Read a JSON request body. Requiring the application/json content type means
 // a browser cannot send it cross-origin without a CORS preflight, which this
 // server never approves, so other web pages cannot drive the admin API.
-function readAdminJson(req, res, onBody) {
+function readAdminJson(req, res, onBody, { allowArray = false } = {}) {
   const contentType = (req.headers["content-type"] || "").split(";")[0].trim();
   if (contentType.toLowerCase() !== "application/json") {
     req.resume();
@@ -2860,8 +2891,13 @@ function readAdminJson(req, res, onBody) {
       sendAdminError(res, 400, "Invalid JSON");
       return;
     }
-    if (body === null || typeof body !== "object" || Array.isArray(body)) {
-      sendAdminError(res, 400, "Expected a JSON object");
+    if (
+      body === null || typeof body !== "object" ||
+      (Array.isArray(body) && !allowArray)
+    ) {
+      sendAdminError(res, 400, allowArray
+        ? "Expected a JSON object or array"
+        : "Expected a JSON object");
       return;
     }
     try {
@@ -2872,6 +2908,91 @@ function readAdminJson(req, res, onBody) {
     }
   });
   req.on("error", () => {});
+}
+
+const ADMIN_MAX_BATCH_RULES = 256;
+
+function bindErrorStatus(err) {
+  if (err.code === "EADDRINUSE") return 409;
+  if (err.code === "EACCES" || err.code === "EADDRNOTAVAIL") return 400;
+  return 500;
+}
+
+// Creates one rule (object body) or several (array body). A batch is all or
+// nothing: every rule is validated before anything binds, all port rules bind
+// in parallel, and if any bind fails every listener the batch opened is
+// closed. The response is sent only once all listeners are bound, and holds
+// the bound host ports.
+async function createRules(res, input) {
+  const isBatch = Array.isArray(input);
+  const inputs = isBatch ? input : [input];
+  if (isBatch && (inputs.length === 0 || inputs.length > ADMIN_MAX_BATCH_RULES)) {
+    sendAdminError(res, 400, `A batch must hold 1 to ${ADMIN_MAX_BATCH_RULES} rules`);
+    return;
+  }
+
+  // Claim fixed ports synchronously so a concurrent request, or a later rule
+  // in this batch, cannot take the same port while this one is binding.
+  const rules = [];
+  const fixedPortRules = [];
+  const releaseFixed = () => {
+    for (const rule of fixedPortRules) releaseHostPorts(rule, rule.host_port);
+  };
+  for (let i = 0; i < inputs.length; i++) {
+    const item = inputs[i];
+    const rule = item !== null && typeof item === "object" && !Array.isArray(item)
+      ? validateRule(item)
+      : "Expected a JSON object";
+    if (typeof rule === "string") {
+      releaseFixed();
+      sendAdminError(res, 400, isBatch ? `Rule ${i}: ${rule}` : rule);
+      return;
+    }
+    if (rule.type === "port" && rule.host_port !== 0) {
+      claimHostPorts(rule, rule.host_port);
+      fixedPortRules.push(rule);
+    }
+    rules.push(rule);
+  }
+  for (const rule of rules) rule.id = nextRuleId++;
+
+  const portRules = rules.filter((rule) => rule.type === "port");
+  const requested = portRules.map((rule) => rule.host_port);
+  const results = await Promise.allSettled(portRules.map(startPortForward));
+  const failedIndex = results.findIndex((result) => result.status === "rejected");
+  if (failedIndex !== -1) {
+    results.forEach((result, i) => {
+      if (result.status === "fulfilled") stopPortForward(portRules[i]);
+    });
+    releaseFixed();
+    const err = results[failedIndex].reason;
+    const failedPort = requested[failedIndex] || "(any)";
+    const prefix = isBatch ? `Rule ${rules.indexOf(portRules[failedIndex])}: ` : "";
+    sendAdminError(
+      res,
+      bindErrorStatus(err),
+      `${prefix}Failed to bind host port ${failedPort}: ${err.code || err.message}`,
+    );
+    return;
+  }
+  portRules.forEach((rule, i) => {
+    if (requested[i] === 0) claimHostPorts(rule, rule.host_port);
+  });
+  for (const rule of rules) proxyRules.push(rule);
+  res.writeHead(201, { "Content-Type": "application/json" });
+  res.end(JSON.stringify(isBatch ? rules : rules[0]));
+}
+
+function claimHostPorts(rule, port) {
+  for (const protocol of rule.protocols) {
+    claimedHostPorts.add(`${protocol}:${port}`);
+  }
+}
+
+function releaseHostPorts(rule, port) {
+  for (const protocol of rule.protocols) {
+    claimedHostPorts.delete(`${protocol}:${port}`);
+  }
 }
 
 function isPort(value) {
@@ -2906,24 +3027,26 @@ function validateRule(input) {
     ) {
       return "protocols must be a non-empty array of \"tcp\" and/or \"udp\"";
     }
-    if (!isPort(input.host_port)) {
-      return "host_port must be an integer from 1 through 65535";
+    // host_port 0 asks for any free port. It must be given explicitly, so a
+    // request that forgets the field is an error rather than a random port.
+    const hostPort = input.host_port;
+    if (hostPort !== 0 && !isPort(hostPort)) {
+      return "host_port must be 0 (any free port) or an integer from 1 through 65535";
     }
     if (input.bind_address && !isIPv4(input.bind_address)) {
       return "bind_address must be an IPv4 address";
     }
-    if (proxyRules.some((rule) =>
-      rule.type === "port" && rule.host_port === input.host_port &&
-      rule.protocols.some((protocol) => protocols.includes(protocol))
+    if (hostPort !== 0 && protocols.some((protocol) =>
+      claimedHostPorts.has(`${protocol}:${hostPort}`)
     )) {
-      return `host port ${input.host_port} is already forwarded`;
+      return `host port ${hostPort} is already forwarded`;
     }
     return {
       type: "port",
       vm: input.vm,
       port: input.port,
       protocols: [...new Set(protocols)],
-      host_port: input.host_port,
+      host_port: hostPort,
       bind_address: input.bind_address || "",
     };
   }
@@ -3016,19 +3139,11 @@ const adminServer = http.createServer((req, res) => {
     res.end(JSON.stringify(proxyRules));
   } else if (req.url === "/api/rules" && req.method === "POST") {
     readAdminJson(req, res, (input) => {
-      const rule = validateRule(input);
-      if (typeof rule === "string") {
-        sendAdminError(res, 400, rule);
-        return;
-      }
-      rule.id = nextRuleId++;
-      proxyRules.push(rule);
-      if (rule.type === "port") {
-        startPortForward(rule);
-      }
-      res.writeHead(201, { "Content-Type": "application/json" });
-      res.end(JSON.stringify(rule));
-    });
+      createRules(res, input).catch((err) => {
+        console.error(`Admin API error: ${err.message}`);
+        sendAdminError(res, 500, "Internal error");
+      });
+    }, { allowArray: true });
   } else if (req.url.startsWith("/api/rules/") && req.method === "DELETE") {
     const id = parseInt(req.url.split("/")[3]);
     const index = proxyRules.findIndex((rule) => rule.id === id);
@@ -3036,6 +3151,7 @@ const adminServer = http.createServer((req, res) => {
       const rule = proxyRules[index];
       if (rule.type === "port") {
         stopPortForward(rule);
+        releaseHostPorts(rule, rule.host_port);
       } else {
         // Legacy support for old tcp/udp rules
         stopTcpForward(rule.id);
@@ -3055,7 +3171,9 @@ const adminServer = http.createServer((req, res) => {
 });
 
 adminServer.listen(ADMIN_PORT, ADMIN_BIND_ADDRESS, () => {
-  console.log(`💡 Admin UI listening on http://${ADMIN_BIND_ADDRESS}:${ADMIN_PORT}`);
+  const { port } = adminServer.address();
+  console.log(`💡 Admin UI listening on http://${ADMIN_BIND_ADDRESS}:${port}`);
+  serverListening("admin", port);
 });
 
 // Append the unmatched request remainder to a rule's target path. Unlike
@@ -3341,7 +3459,9 @@ proxyServer.on("upgrade", async (req, socket, head) => {
 });
 
 proxyServer.listen(PROXY_PORT, PROXY_BIND_ADDRESS, () => {
+  const { port } = proxyServer.address();
   console.log(
-    `💡 Proxy server listening on http://${PROXY_BIND_ADDRESS}:${PROXY_PORT}`,
+    `💡 Proxy server listening on http://${PROXY_BIND_ADDRESS}:${port}`,
   );
+  serverListening("proxy", port);
 });

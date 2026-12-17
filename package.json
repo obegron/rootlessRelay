@@ -1,6 +1,6 @@
 {
   "name": "rootlessrelay",
-  "version": "0.6.2",
+  "version": "0.6.3",
   "description": "A WebSocket based VPN/proxy relay for virtual machines.",
   "main": "relay.js",
   "bin": {
@@ -15,6 +15,7 @@
     "tcp_pacer.js",
     "tcp_retransmission.js",
     "udp_flow_manager.js",
+    "port_allocator.js",
     "admin.html",
     "CHANGELOG.md"
   ],
@@ -26,6 +27,7 @@
     "test:network": "RUN_NETWORK_TESTS=1 node --test --test-concurrency=1 tests/*-network.test.js",
     "bench:ip-stack": "node benchmarks/ip-stack-throughput.js",
     "bench:ws": "node benchmarks/ws-relay-throughput.js",
+    "bench:port-allocation": "node benchmarks/port-allocation.js",
     "bench:tcp-egress": "node benchmarks/tcp-egress-throughput.js",
     "bench:tcp-ingress": "node benchmarks/tcp-ingress-throughput.js",
     "bench:tcp-compare": "node benchmarks/compare-tcp-egress.js",

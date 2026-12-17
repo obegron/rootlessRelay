@@ -1,5 +1,35 @@
 # Changelog
 
+## 0.6.3 — 2026-12-17
+
+### Added
+
+- Port forwards can take `host_port: 0` (or a blank Local Port in the admin
+  UI) to use any free host port. The kernel picks the port, and a TCP+UDP
+  rule gets the same number for both protocols.
+- `POST /api/rules` also takes an array of up to 256 rules. The batch is all or
+  nothing, and its port rules bind in parallel. Creating rules in batches of
+  64 costs about 29 µs per rule, compared with about 200 µs for one rule per
+  request.
+- `npm run bench:port-allocation` benchmarks port allocation and the admin API.
+- A relay started with `child_process.fork()` sends `ready` (with the bound
+  WebSocket, admin and proxy ports), `vm-ip` and `vm-ip-released` messages
+  to its parent, so a launcher does not have to poll the admin API. Ports set
+  to 0 pick free ports. Waiting for `ready` took 51 ms where polling with a
+  10 ms backoff took 80 ms.
+
+### Fixed
+
+- Creating a port forward now answers only after its listeners are bound, and
+  the response holds the bound port. A port that cannot be bound returns an
+  error (409 when it is already in use) and no rule is created. Before, the
+  rule was created and returned even when binding failed.
+- Two requests for the same host port at the same time can no longer both
+  succeed.
+- The startup log shows the bound port when a server port is 0.
+- A port forward logs one line when it starts listening, naming the protocols,
+  host address and VM target. Before, it logged one line per protocol.
+
 ## 0.6.2 — 2026-12-15
 
 ### Fixed

@@ -149,6 +149,28 @@ The slow-sink test now pauses three times, then resumes fully, and requires both
 window closure and reopening; it no longer assumes a perpetually pausing sink
 must drain within an arbitrary measurement interval.
 
+## Port forward creation — 2026-12-17
+
+`npm run bench:port-allocation` measures the port allocator in process and the
+admin API against a spawned relay over a keep-alive connection. Results from
+one run are in `results/2026-12-17-port-allocation.json`.
+
+| Path | p50 |
+|---|---|
+| Allocator, TCP+UDP on any free port | 22 µs |
+| `POST /api/rules`, one rule | 202 µs |
+| `DELETE /api/rules/:id` | 136 µs |
+| `POST /api/rules`, batch of 64, per rule | 29 µs |
+
+The allocator is close to its syscall cost: the kernel picks the port, so it
+does not search. A bare Node HTTP server answering the same request from the
+same client takes about 114 µs. Disabling binding entirely lowered
+POST latency by about 48 µs and relay CPU by about 44 µs per create+delete
+cycle, so most of a single call's cost is HTTP. The relay's own JavaScript is
+about 5% of its CPU in this benchmark. Merging the two per-rule log lines and
+dropping the `Date` header made no measurable difference. Batching spreads the
+HTTP cost over many rules and binds them in parallel.
+
 ## Remaining correctness work
 
 The September 26 follow-up fixes overlapping/resegmented receive tails,

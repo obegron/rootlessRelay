@@ -1,0 +1,100 @@
+{
+  "node": "v26.15.0",
+  "iterations": 5120,
+  "allocator": {
+    "tcp": {
+      "n": 5120,
+      "meanUs": 19.6,
+      "p50Us": 14.6,
+      "p99Us": 61.5,
+      "perSecond": 38804
+    },
+    "udp": {
+      "n": 5120,
+      "meanUs": 14,
+      "p50Us": 11.6,
+      "p99Us": 33.8,
+      "perSecond": 52811
+    },
+    "tcpUdp": {
+      "n": 5120,
+      "meanUs": 26.5,
+      "p50Us": 21.6,
+      "p99Us": 56.9,
+      "perSecond": 28675
+    },
+    "tcpUdpFixed": {
+      "n": 5120,
+      "meanUs": 25.1,
+      "p50Us": 22.1,
+      "p99Us": 55.3,
+      "perSecond": 39776
+    }
+  },
+  "api": {
+    "sequential": {
+      "create": {
+        "n": 5120,
+        "meanUs": 213.9,
+        "p50Us": 201.8,
+        "p99Us": 330.6,
+        "perSecond": 2770
+      },
+      "delete": {
+        "n": 5120,
+        "meanUs": 143.6,
+        "p50Us": 135,
+        "p99Us": 247.5,
+        "perSecond": 2770
+      },
+      "relayCpuUsPerCycle": 232.4
+    },
+    "concurrent32": {
+      "create": {
+        "n": 5120,
+        "meanUs": 2536.8,
+        "p50Us": 2364.6,
+        "p99Us": 4939.2,
+        "perSecond": 6368
+      },
+      "delete": {
+        "n": 5120,
+        "meanUs": 2472.9,
+        "p50Us": 2362,
+        "p99Us": 4725.3,
+        "perSecond": 6368
+      },
+      "relayCpuUsPerCycle": 173.8
+    },
+    "batch16": {
+      "create": {
+        "n": 5120,
+        "meanUs": 36.8,
+        "p50Us": 34.9,
+        "p99Us": 54.2,
+        "perSecond": 27200
+      },
+      "batchSize": 16
+    },
+    "batch64": {
+      "create": {
+        "n": 5120,
+        "meanUs": 31.9,
+        "p50Us": 28.9,
+        "p99Us": 245.6,
+        "perSecond": 31343
+      },
+      "batchSize": 64
+    },
+    "batch256": {
+      "create": {
+        "n": 5120,
+        "meanUs": 29.9,
+        "p50Us": 26.1,
+        "p99Us": 97.3,
+        "perSecond": 33490
+      },
+      "batchSize": 256
+    }
+  }
+}
