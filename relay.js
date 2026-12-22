@@ -790,7 +790,14 @@ class VMSession {
   // Both TCP directions have the same receive sequence space. Return true
   // only when this segment delivers a new FIN to the local stream.
   receiveTCPSegment(conn, sequence, payload, fin) {
-    if (!payload.length && !fin) return false;
+    if (!payload.length && !fin) {
+      // An empty segment below RCV.NXT is a keepalive probe (Linux sends no
+      // data). RFC 9293 requires an ACK for it; without one the peer resets
+      // an idle connection once its probes run out. Ordinary ACKs carry
+      // RCV.NXT and get no reply.
+      if (((sequence - conn.vmSeq) | 0) < 0) this.sendTCPAck(conn);
+      return false;
+    }
     const finSequence = (sequence + payload.length) >>> 0;
     const offset = (sequence - conn.vmSeq) | 0;
     if (conn.peerFin || offset > 0) {
