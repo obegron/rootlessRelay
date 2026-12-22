@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- A VM gets the IP address it asks for when that address is free and in the
+  DHCP pool. The relay reads it from the DHCP request (option 50, or the
+  current address in a renewal) or from the sender address of the first ARP
+  packet. VMs that keep their address while the relay restarts, such as
+  several VMs resumed from snapshots, no longer swap addresses when they come
+  back in another order.
+
 ## 0.6.4 — 2026-12-22
 
 ### Fixed
