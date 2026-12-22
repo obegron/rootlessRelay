@@ -321,14 +321,19 @@ const usedIPs = new Set([GATEWAY_OCTET]); // Gateway is always reserved
 // Each session owns at most one IP. A MAC keeps its previous IP when that IP
 // is free, but two live sessions with the same MAC (e.g. cloned VMs or
 // emulator defaults) get distinct IPs rather than silently sharing one.
-function allocateIP(mac, session) {
+//
+// An address that the client asks for comes first. A VM that kept its lease
+// while the relay restarted, such as one resumed from a snapshot, still uses
+// its old address and must not get another VM's.
+function allocateIP(mac, session, requested) {
   if (session.vmIP) return session.vmIP;
 
-  const preferred = macToIP.get(mac);
-  if (preferred) {
+  for (const preferred of [requested, macToIP.get(mac)]) {
+    if (!preferred?.startsWith(SUBNET_PREFIX)) continue;
     const octet = Number(preferred.slice(SUBNET_PREFIX.length));
-    if (!usedIPs.has(octet)) {
+    if (octet >= DHCP_START && octet <= DHCP_END && !usedIPs.has(octet)) {
       usedIPs.add(octet);
+      macToIP.set(mac, preferred);
       session.vmIP = preferred;
       ipToSession.set(preferred, session);
       notifyParent({ type: "vm-ip", sessionId: session.sessionId, vmIP: preferred, vmMAC: mac });
@@ -1371,7 +1376,7 @@ class VMSession {
     // Assign IP based on MAC if not already assigned
     if (!this.vmIP && this.vmMAC) {
       try {
-        allocateIP(this.vmMAC, this);
+        allocateIP(this.vmMAC, this, senderIP);
         console.log(`✅ VM IP assigned: ${this.vmIP} (MAC: ${this.vmMAC})`);
       } catch (err) {
         console.error(`❌ Failed to allocate IP: ${err.message}`);
@@ -2370,6 +2375,8 @@ class VMSession {
     ).join(":");
 
     let msgType = 0;
+    // A renewal has the current address in ciaddr, other requests in option 50.
+    let requested = udp.readUInt32BE(12) ? udp.subarray(12, 16).join(".") : undefined;
     let off = 240;
 
     if (udp.readUInt32BE(236) !== 0x63825363) return;
@@ -2386,6 +2393,7 @@ class VMSession {
       const len = udp[off + 1];
       if (off + 2 + len > udp.length) return;
       if (opt === 53) msgType = udp[off + 2];
+      if (opt === 50 && len === 4) requested ??= udp.subarray(off + 2, off + 6).join(".");
       off += 2 + len;
     }
 
@@ -2394,7 +2402,7 @@ class VMSession {
     try {
       // The session's IP, regardless of the client hardware address claimed
       // in the request, so one VM cannot drain the pool.
-      assignedIP = allocateIP(clientMACStr, this);
+      assignedIP = allocateIP(clientMACStr, this, requested);
     } catch (err) {
       console.error(`❌ ${err.message}`);
       return;
