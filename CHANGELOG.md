@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.6.4 — 2026-12-22
+
+### Fixed
+
+- TCP keepalive probes are acknowledged. A Linux keepalive probe is an empty
+  segment one below the expected sequence number, and the relay dropped it
+  without the ACK that RFC 9293 requires. The VM then reset idle connections
+  after its probes ran out: about 150 s for Go servers, which probe every 15 s
+  nine times. For example, `docker run` through a port forward lost its
+  `/wait` request when a container ran longer than that. Both forwarded and
+  outbound connections are fixed. Probes that carry one old byte (BSD,
+  Windows) were already acknowledged, and ordinary empty ACKs still get no
+  reply.
+
 ## 0.6.3 — 2026-12-17
 
 ### Added

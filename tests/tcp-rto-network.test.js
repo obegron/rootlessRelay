@@ -570,6 +570,34 @@ for (const reverse of [false, true]) {
       } finally { await conn.close(); }
     });
 
+  // A keepalive probe repeats the last acknowledged sequence number: Linux
+  // sends no data, BSD and Windows one old byte. RFC 9293 requires an ACK;
+  // without one the VM resets an idle connection when its probes run out.
+  for (const probe of [Buffer.alloc(0), Buffer.from("x")]) {
+    test(`${direction} TCP acknowledges a keepalive probe with ${probe.length ? "one old byte" : "no data"}`,
+      { skip: process.env.RUN_NETWORK_TESTS !== "1", timeout: 10000 }, async () => {
+        const conn = await openTestConnection(reverse);
+        try {
+          conn.frames.frames.length = 0;
+          conn.send({ seq: 1000, payload: probe });
+          const ack = await conn.frames.waitFor((frame) => frame.ackFlag && !frame.payload.length, 500);
+          assert.equal(ack.ack, 1001);
+          assert.equal(conn.received.length, 0);
+        } finally { await conn.close(); }
+      });
+  }
+
+  test(`${direction} TCP does not answer an ordinary empty ACK`,
+    { skip: process.env.RUN_NETWORK_TESTS !== "1", timeout: 10000 }, async () => {
+      const conn = await openTestConnection(reverse);
+      try {
+        await delay(50);
+        conn.frames.frames.length = 0;
+        conn.send({ seq: 1001 });
+        await conn.frames.expectNone((frame) => frame.ackFlag, 300);
+      } finally { await conn.close(); }
+    });
+
   test(`${direction} TCP drains overlapping out-of-order tails without retransmission`,
     { skip: process.env.RUN_NETWORK_TESTS !== "1", timeout: 10000 }, async () => {
       const conn = await openTestConnection(reverse);
