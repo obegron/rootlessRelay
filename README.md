@@ -31,6 +31,7 @@ These default values can be overridden by setting corresponding environment vari
 | `MAX_CONNECTIONS_PER_IP` | Maximum number of concurrent WebSocket connections from a single IP.   | `4`         |
 | `ENABLE_WSS`             | Use Secure WebSockets (WSS). Requires `cert.pem` and `key.pem`.        | `true`      |
 | `ENABLE_VM_TO_VM`        | Allow VMs on the same relay to communicate with each other.            | `true`      |
+| `HOST_PORTS`             | Services on this computer that VMs may reach at the gateway's address, as `gatewayPort:hostPort`, separated by commas. The relay connects to `127.0.0.1`. | none |
 | `LOG_LEVEL`              | Controls logging verbosity. `0` (Disabled), `1` (Debug), `2` (Trace). Debug logs every packet and costs significant throughput. | `0` (Disabled) |
 
 ### Network & Port Settings
