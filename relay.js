@@ -65,6 +65,18 @@ const ENABLE_WSS = process.env.ENABLE_WSS !== undefined ? process.env.ENABLE_WSS
 // ENV: ENABLE_VM_TO_VM
 const ENABLE_VM_TO_VM = process.env.ENABLE_VM_TO_VM !== undefined ? process.env.ENABLE_VM_TO_VM === 'true' : true;
 
+// HOST_PORTS: Services on this computer that VMs may reach at the gateway's address,
+// as a comma-separated list of gatewayPort:hostPort. The relay connects to 127.0.0.1.
+// Example: "5000:41234" lets VMs open 10.0.2.2:5000. By default there are none.
+// ENV: HOST_PORTS
+const HOST_PORTS = new Map((process.env.HOST_PORTS || "").split(",").filter(Boolean).map((entry) => {
+  const ports = entry.trim().split(":").map(Number);
+  if (ports.length !== 2 || !ports.every((port) => Number.isInteger(port) && port > 0 && port < 65536)) {
+    throw new RangeError("HOST_PORTS must be a list of gatewayPort:hostPort");
+  }
+  return ports;
+}));
+
 // --- Advanced Settings ---
 // ==============================================================================
 
@@ -1464,6 +1476,15 @@ class VMSession {
 
     if (protocol === 6 && dstIP === GATEWAY_IP) {
       if (parsed.moreFragments || parsed.fragmentOffset !== 0) return;
+      const ihl = (ipPacket[0] & 0x0f) * 4;
+      if (HOST_PORTS.size > 0 && ipPacket.length >= ihl + 20) {
+        const dstPort = ipPacket.readUInt16BE(ihl + 2);
+        // A connection to the VM can have the same port at the gateway.
+        if (HOST_PORTS.has(dstPort) && !this.reverseTcpConnections.has(dstPort)) {
+          this.handleTCP(ipPacket, parsed);
+          return;
+        }
+      }
       this.handleReverseTCP(ipPacket, parsed);
       return;
     }
@@ -1590,7 +1611,10 @@ class VMSession {
 
       // A host FIN closes only the host-to-VM direction. Keep the write
       // side available until the VM sends its own FIN.
-      const socket = net.connect({ port: dstPort, host: dstIP, allowHalfOpen: true }, () => {
+      const target = dstIP === GATEWAY_IP
+        ? { port: HOST_PORTS.get(dstPort), host: "127.0.0.1" }
+        : { port: dstPort, host: dstIP };
+      const socket = net.connect({ ...target, allowHalfOpen: true }, () => {
         if (log_level >= LOG_LEVEL_DEBUG) {
           console.log(`   ✅ Connected to ${dstIP}:${dstPort}`);
         }
