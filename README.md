@@ -184,7 +184,9 @@ Port forwards are managed with the admin API:
   are bound and holds the bound `host_port`. A port that cannot be bound
   returns 409 (in use) or 400, and no rule is created. An array of up to 256
   rules creates them all or none.
-- `DELETE /api/rules/<id>` removes a rule. `GET /api/rules` and
+- `DELETE /api/rules/<id>` removes a rule. Connections that are open already
+  stay. With `?connections=close` they end too, and the VM gets a reset for
+  each. `GET /api/rules` and
   `GET /api/sessions` list rules and connected VMs.
 
 A program that starts the relay with `child_process.fork()` gets these

@@ -4,6 +4,13 @@
 
 ### Added
 
+- `DELETE /api/rules/<id>?connections=close` also ends the TCP connections of a
+  port forward. The VM gets a reset, so its side is gone at once.
+
+## 0.6.7 — 2026-12-25
+
+### Added
+
 - `EGRESS` limits which addresses VMs may reach: `public`, `lan`, IPv4 ranges and host
   names, each with an optional port. Without it, nothing changes.
 - `HOST_PORTS` lets VMs reach chosen services on the host's loopback address

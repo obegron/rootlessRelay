@@ -2746,6 +2746,17 @@ const udpProxySockets = new Map();
 // "tcp:<port>" / "udp:<port>" for every port rule that is bound or binding.
 const claimedHostPorts = new Set();
 
+// The local clients of each port rule, by rule id.
+const tcpForwardClients = new Map();
+
+// Ends the connections of a port rule. The VM gets a reset, so that its side
+// is gone at once.
+function closeForwardedConnections(ruleId) {
+  for (const socket of tcpForwardClients.get(ruleId) ?? []) {
+    socket.destroy(new Error("the port forward was removed"));
+  }
+}
+
 function stopTcpForward(ruleId) {
   if (runningTcpProxies.has(ruleId)) {
     if (log_level >= LOG_LEVEL_DEBUG) {
@@ -2828,6 +2839,17 @@ function createTcpForwardServer(rule, bindAddress) {
     // preventing delays by sending small packets immediately.
     localSocket.setNoDelay(true);
 
+    let clients = tcpForwardClients.get(rule.id);
+    if (!clients) tcpForwardClients.set(rule.id, clients = new Set());
+    clients.add(localSocket);
+    localSocket.once("close", () => {
+      clients.delete(localSocket);
+      if (clients.size === 0 && tcpForwardClients.get(rule.id) === clients) tcpForwardClients.delete(rule.id);
+    });
+    // Until the VM has answered. Later errors are handled below.
+    const ignore = () => {};
+    localSocket.on("error", ignore);
+
     const targetSession = ipToSession.get(rule.vm);
     if (!targetSession) {
       console.log(
@@ -2848,6 +2870,12 @@ function createTcpForwardServer(rule, bindAddress) {
         connKey,
       } = await targetSession
         .createTCPConnection(rule.port);
+      if (localSocket.destroyed) {
+        const conn = targetSession.reverseTcpConnections.get(connKey);
+        if (conn) targetSession.abortReverseConnection(connKey, conn, new Error("the client left"));
+        return;
+      }
+      localSocket.off("error", ignore);
       console.log(
         `[TCP PROXY] Connection to VM established (key: ${connKey}). Piping data.`,
       );
@@ -3224,12 +3252,14 @@ const adminServer = http.createServer((req, res) => {
       });
     }, { allowArray: true });
   } else if (req.url.startsWith("/api/rules/") && req.method === "DELETE") {
-    const id = parseInt(req.url.split("/")[3]);
+    const url = new URL(req.url, "http://relay");
+    const id = parseInt(url.pathname.split("/")[3]);
     const index = proxyRules.findIndex((rule) => rule.id === id);
     if (index !== -1) {
       const rule = proxyRules[index];
       if (rule.type === "port") {
         stopPortForward(rule);
+        if (url.searchParams.get("connections") === "close") closeForwardedConnections(rule.id);
         releaseHostPorts(rule, rule.host_port);
       } else {
         // Legacy support for old tcp/udp rules
