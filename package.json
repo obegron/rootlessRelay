@@ -9,6 +9,7 @@
   "files": [
     "relay.js",
     "clock.js",
+    "egress.js",
     "tcp_utils.js",
     "packet_utils.js",
     "rate_limiter.js",

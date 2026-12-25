@@ -4,6 +4,8 @@
 
 ### Added
 
+- `EGRESS` limits which addresses VMs may reach: `public`, `lan`, IPv4 ranges and host
+  names, each with an optional port. Without it, nothing changes.
 - `HOST_PORTS` lets VMs reach chosen services on the host's loopback address
   through the gateway, for example `HOST_PORTS=5000:41234` for a package or
   image cache at `10.0.2.2:5000`. All other gateway ports stay closed.

@@ -32,7 +32,30 @@ These default values can be overridden by setting corresponding environment vari
 | `ENABLE_WSS`             | Use Secure WebSockets (WSS). Requires `cert.pem` and `key.pem`.        | `true`      |
 | `ENABLE_VM_TO_VM`        | Allow VMs on the same relay to communicate with each other.            | `true`      |
 | `HOST_PORTS`             | Services on this computer that VMs may reach at the gateway's address, as `gatewayPort:hostPort`, separated by commas. The relay connects to `127.0.0.1`. | none |
+| `EGRESS`                 | Limits which addresses VMs may reach. A comma-separated list of `public`, `lan`, IPv4 addresses or ranges, and host names, each with an optional `:port`. An empty value allows none. See [Limit outgoing connections](#limit-outgoing-connections). | no limits |
 | `LOG_LEVEL`              | Controls logging verbosity. `0` (Disabled), `1` (Debug), `2` (Trace). Debug logs every packet and costs significant throughput. | `0` (Disabled) |
+
+### Limit outgoing connections
+
+Without `EGRESS`, VMs can reach everything that this computer can. Examples:
+
+| `EGRESS` | VMs can reach |
+| --- | --- |
+| (empty) | nothing |
+| `public` | the internet, but not the local network or this computer |
+| `public,lan` | the internet and the local network |
+| `pypi.org:443,*.pythonhosted.org:443` | only these sites, over HTTPS |
+| `192.168.1.0/24:5432` | PostgreSQL servers in one network |
+
+- Names go through DNS. The relay passes on queries for allowed names, only to
+  `DNS_SERVER_IP`, and opens the IPv4 addresses in the answers for at least 10 minutes.
+  All other names do not exist for the VM.
+- A name opens its addresses, not only the site itself. Other sites at the same
+  address, such as a shared CDN, can be reached as well.
+- Loopback, link-local and cloud metadata addresses stay closed unless a rule has the address
+  itself. That is so for names, too.
+- `HOST_PORTS`, port forwards, the proxy and traffic between VMs are not affected.
+  `ENABLE_VM_TO_VM=false` separates the VMs.
 
 ### Network & Port Settings
 
