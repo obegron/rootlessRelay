@@ -17,6 +17,7 @@ const { TCPPacer, VALID_MODES } = require("./tcp_pacer");
 const { TCPRetransmissionQueue } = require("./tcp_retransmission");
 const { UDPFlowManager } = require("./udp_flow_manager");
 const { bindPortForward } = require("./port_allocator");
+const { Egress } = require("./egress");
 
 // When the relay runs under child_process.fork(), it reports events over the
 // IPC channel so the launcher does not have to poll the admin API:
@@ -121,6 +122,14 @@ if (
 // DNS_SERVER_IP: The IP address of the DNS server provided to the VMs via DHCP.
 // ENV: DNS_SERVER_IP
 const DNS_SERVER_IP = process.env.DNS_SERVER_IP || "8.8.8.8";
+
+// EGRESS: Which addresses VMs may reach, as a comma-separated list of `public`, `lan`,
+// IPv4 addresses or ranges, and host names (`example.com`, `*.example.com`), each with an
+// optional :port. An empty list allows none. Not set: no limits.
+// ENV: EGRESS
+const egress = process.env.EGRESS === undefined
+  ? undefined
+  : new Egress(process.env.EGRESS, { dnsServer: DNS_SERVER_IP });
 
 // VM_MTU: MTU of the private VM-to-relay link. The relay terminates TCP, so
 // this may be larger than the public Internet MTU when the virtual NIC accepts
@@ -485,6 +494,7 @@ class VMSession {
       idleTimeoutMs: UDP_FLOW_IDLE_TIMEOUT_MS,
       maxFlows: MAX_UDP_FLOWS_PER_SESSION,
       onResponse: (payload, flow) => {
+        if (flow.isDNS) egress?.learn(payload);
         const response = flow.isDNS ? this.filterDNSResponse(payload) : payload;
         // Parse each flow's addresses once rather than for every datagram.
         flow.remoteAddress ??= ipv4Bytes(flow.remoteIP);
@@ -1530,6 +1540,20 @@ class VMSession {
     else if (protocol === 6) this.handleTCP(ipPacket, parsed);
   }
 
+  // Answer a SYN as a closed port does.
+  refuseTCP(vmIP, vmPort, remoteIP, remotePort, ack) {
+    if (log_level >= LOG_LEVEL_DEBUG) console.log(`🚫 EGRESS refuses TCP ${remoteIP}:${remotePort}`);
+    const tcp = Buffer.alloc(20);
+    tcp.writeUInt16BE(remotePort, 0);
+    tcp.writeUInt16BE(vmPort, 2);
+    tcp.writeUInt32BE(ack, 8);
+    tcp[12] = 5 << 4;
+    tcp[13] = 0x14; // RST, ACK
+    const packet = buildIPv4Packet(tcp, remoteIP, vmIP, 6);
+    packet.writeUInt16BE(tcpChecksum(packet), 36);
+    this.sendIPToVM(packet);
+  }
+
   handleTCP(ipPacket, parsed = parseIPv4Packet(ipPacket)) {
     if (!parsed) return;
     const ihl = (ipPacket[0] & 0x0f) * 4;
@@ -1607,6 +1631,11 @@ class VMSession {
       }
       if (log_level >= LOG_LEVEL_DEBUG) {
         console.log(`   Opening connection to ${dstIP}:${dstPort}`);
+      }
+
+      if (egress && dstIP !== GATEWAY_IP && !egress.allows(dstIP, dstPort)) {
+        this.refuseTCP(srcIP, srcPort, dstIP, dstPort, (seqNum + 1) >>> 0);
+        return;
       }
 
       // A host FIN closes only the host-to-VM direction. Keep the write
@@ -2206,6 +2235,12 @@ class VMSession {
         console.log(`   🔎 DNS Query for: ${hostname}`);
       }
 
+      const answer = egress ? egress.query(payload, dstIP) : true;
+      if (answer !== true) {
+        if (answer) this.sendUDPToVM(answer, dstPort, srcPort, ipv4Bytes(dstIP), ipv4Bytes(srcIP));
+        return;
+      }
+
       const accepted = this.udpFlows.send(payload, {
         vmPort: srcPort,
         vmIP: srcIP,
@@ -2216,6 +2251,11 @@ class VMSession {
       if (!accepted && log_level >= LOG_LEVEL_DEBUG) {
         console.log(`UDP flow limit reached; dropping DNS query`);
       }
+      return;
+    }
+
+    if (egress && !egress.allows(dstIP, dstPort)) {
+      if (log_level >= LOG_LEVEL_DEBUG) console.log(`🚫 EGRESS drops UDP to ${dstIP}:${dstPort}`);
       return;
     }
 
