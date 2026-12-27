@@ -61,7 +61,7 @@ test("a VM reaches the host's services in HOST_PORTS, and no others", { timeout:
     const packet = data.subarray(14), parsed = parseIPv4Packet(packet);
     if (parsed?.protocol !== 6) return;
     const tcp = packet.subarray((packet[0] & 15) * 4, packet.readUInt16BE(2));
-    segments.push({ from: parsed.srcIP, srcPort: tcp.readUInt16BE(0), dstPort: tcp.readUInt16BE(2), seq: tcp.readUInt32BE(4), flags: tcp[13], data: tcp.subarray((tcp[12] >> 4) * 4) });
+    segments.push({ from: parsed.srcIP, srcPort: tcp.readUInt16BE(0), dstPort: tcp.readUInt16BE(2), seq: tcp.readUInt32BE(4), ack: tcp.readUInt32BE(8), flags: tcp[13], data: tcp.subarray((tcp[12] >> 4) * 4) });
     ws.emit("segment");
   });
   async function segment(matches) {
@@ -87,4 +87,7 @@ test("a VM reaches the host's services in HOST_PORTS, and no others", { timeout:
   await new Promise((resolve) => setTimeout(resolve, 500));
   assert.equal(connections, 1);
   assert.equal(segments.some(({ dstPort, flags }) => dstPort !== 40000 && !(flags & RST)), false);
+  // A VM only believes a reset that acknowledges its SYN.
+  const refused = segments.filter(({ dstPort }) => dstPort !== 40000);
+  assert.deepEqual(refused.map(({ from, srcPort, flags, ack }) => [from, srcPort, flags, ack]), [[GATEWAY, port, RST | ACK, 101], [GATEWAY, 5001, RST | ACK, 101]]);
 });

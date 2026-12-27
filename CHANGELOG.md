@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### Fixed
+
+- A connection from a VM to a closed port of the gateway is refused at once.
+  Before, the VM ignored the reset and tried again until it timed out.
+
+## 0.6.8 — 2026-12-25
+
 ### Added
 
 - `DELETE /api/rules/<id>?connections=close` also ends the TCP connections of a

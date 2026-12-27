@@ -1222,6 +1222,12 @@ class VMSession {
     }
 
     if (!conn) {
+      if (SYN && !ACK) {
+        // The VM opens a connection to a closed port of the gateway. It only
+        // believes a reset that acknowledges its SYN, and else keeps trying.
+        this.refuseTCP(srcIP, srcPort, dstIP, dstPort, (seqNum + 1) >>> 0);
+        return;
+      }
       if (this.recentlyClosed.has(connKey)) {
         return;
       }
@@ -1542,7 +1548,7 @@ class VMSession {
 
   // Answer a SYN as a closed port does.
   refuseTCP(vmIP, vmPort, remoteIP, remotePort, ack) {
-    if (log_level >= LOG_LEVEL_DEBUG) console.log(`🚫 EGRESS refuses TCP ${remoteIP}:${remotePort}`);
+    if (log_level >= LOG_LEVEL_DEBUG) console.log(`🚫 Refusing TCP ${remoteIP}:${remotePort}`);
     const tcp = Buffer.alloc(20);
     tcp.writeUInt16BE(remotePort, 0);
     tcp.writeUInt16BE(vmPort, 2);
