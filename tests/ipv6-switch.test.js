@@ -157,6 +157,40 @@ test("reverse paths require exact, live tuples and expire on detach", () => {
   assert.equal(next.frames.length, 1);
 });
 
+test("a neighbor that routes can still be reached", () => {
+  const { link, a, b } = fixture();
+  // Linux sets the router flag in its answers while it forwards IPv6.
+  for (const flags of [0x60, 0xe0]) {
+    const f = packet(58, 0, true).subarray(0, 86);
+    bytes(peers[0].mac).copy(f);
+    f[54] = 136;
+    f[58] = flags;
+    bytes(peers[0].address).copy(f, 38);
+    bytes(peers[1].address).copy(f, 62);
+    f[78] = 2;
+    const before = a.frames.length;
+    link.forward(b, checksum(f));
+    assert.equal(a.frames.length, before + 1, `flags ${flags}`);
+  }
+});
+
+test("a flow in use outlives newer ones that are idle", () => {
+  const { link, a, b, c } = fixture();
+  const other = source => {
+    const f = packet(17, 5000, false, source);
+    bytes(peers[2].mac).copy(f, 6);
+    bytes(peers[2].address).copy(f, 22);
+    return checksum(f);
+  };
+  link.forward(a, packet());
+  for (let i = 0; i < 4096; i++) {
+    if (i % 1000 === 0) link.forward(a, packet());
+    link.forward(c, other(1024 + i));
+  }
+  link.forward(b, packet(6, 32123, true, 179));
+  assert.equal(a.frames.length, 1);
+});
+
 test("relay rejects implicit peer permission and malformed manifests without logging tokens", () => {
   const { spawnSync } = require("node:child_process");
   for (const value of ["false", undefined, "true"]) {
@@ -208,3 +242,31 @@ test("WebSocket entry point rejects unknown and concurrent tokens, then switches
     a.send(packet());
     assert.deepEqual((await next)[0], packet());
   });
+
+test("a refused client cannot stop the relay with a broken frame", { timeout: 10000 }, async t => {
+  const { fork } = require("node:child_process");
+  const { once } = require("node:events");
+  const net = require("node:net");
+  const host = "127.0.0.1";
+  const upgrade = path => `GET ${path} HTTP/1.1\r\nHost: relay\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n` +
+    "Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n";
+  // Refused for its token, and for the number of connections.
+  for (const [extra, path] of [[{ ENABLE_VM_TO_VM: "true", IPV6_PEERS: JSON.stringify(manifest) }, "/unknown"], [{ MAX_CONNECTIONS_PER_IP: "0" }, "/"]]) {
+    const child = fork(require.resolve("../relay"), [], {
+      env: {
+        EGRESS: "", ENABLE_WSS: "false", WS_PORT: "0", ADMIN_PORT: "0", PROXY_PORT: "0",
+        WS_BIND_ADDRESS: host, ADMIN_BIND_ADDRESS: host, PROXY_BIND_ADDRESS: host, ...extra,
+      },
+      stdio: ["ignore", "ignore", "ignore", "ipc"],
+    });
+    t.after(() => child.kill());
+    const [ready] = await once(child, "message");
+    const client = net.connect(ready.wsPort, host);
+    client.on("error", () => {});
+    client.write(Buffer.concat([Buffer.from(upgrade(path)), Buffer.from([255, 255, 255, 255, 255])]));
+    client.resume();
+    await once(client, "close");
+    await new Promise(resolve => setTimeout(resolve, 200));
+    assert.equal(child.exitCode, null, path);
+  }
+});

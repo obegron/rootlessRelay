@@ -53,7 +53,8 @@ function neighbor(frame, sender, receiver, src, dst) {
     return dst === "ff0200000000000000000001ff" + target.slice(-6) ||
       (src !== UNSPECIFIED && dst === target);
   }
-  return src === target && owns(sender, target) && !(frame[58] & 0x80) &&
+  // The router flag is fine: Linux sets it while a guest forwards IPv6, as for BGP.
+  return src === target && owns(sender, target) &&
     (owns(receiver, dst) || (dst === ALL_NODES && !(frame[58] & 0x40)));
 }
 
@@ -117,9 +118,9 @@ class IPv6Switch {
       return true;
     }
     const key = [protocol, dst, dport, src, sport].join();
-    if (!this.replies.has(key) && this.replies.size >= MAX_REPLIES) {
-      this.replies.delete(this.replies.keys().next().value);
-    }
+    // Again at the end, so the first one is always the one unused for longest.
+    this.replies.delete(key);
+    if (this.replies.size >= MAX_REPLIES) this.replies.delete(this.replies.keys().next().value);
     this.replies.set(key, { from, to, until: now + IDLE_MS });
     return true;
   }
