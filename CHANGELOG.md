@@ -1,6 +1,19 @@
 # Changelog
 
-## Unreleased
+## 0.6.10 — 2026-12-30
+
+### Added
+
+- `IPV6_PEERS` connects a fixed set of VMs with private IPv6 (experimental). They can
+  ping each other and reach the TCP and UDP ports that you list. Without it, nothing
+  changes. See "Private IPv6 peers" in the README.
+
+### Fixed
+
+- A client that was refused, for example at `MAX_CONNECTIONS_PER_IP`, could stop the
+  relay with a broken WebSocket frame.
+
+## 0.6.9 — 2026-12-27
 
 ### Fixed
 
