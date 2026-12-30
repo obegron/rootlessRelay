@@ -8,6 +8,7 @@
   },
   "files": [
     "relay.js",
+    "ipv6_switch.js",
     "clock.js",
     "egress.js",
     "tcp_utils.js",
