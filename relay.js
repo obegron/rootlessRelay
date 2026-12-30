@@ -2682,6 +2682,10 @@ class VMSession {
 
 wss.on("connection", (ws, req) => {
   const clientIP = req.socket.remoteAddress;
+  // Also for clients that are refused below: they can still send until they are gone.
+  ws.on("error", (err) => {
+    console.error("⚠️ WebSocket error:", err.message);
+  });
   try {
     if (ws._socket && typeof ws._socket.setNoDelay === "function") {
       ws._socket.setNoDelay(true);
@@ -2737,10 +2741,6 @@ wss.on("connection", (ws, req) => {
     session.close();
     ipv6?.detach(session);
     activeSessions.delete(sessionId);
-  });
-
-  ws.on("error", (err) => {
-    console.error("⚠️ WebSocket error:", err.message);
   });
 });
 
