@@ -141,6 +141,17 @@ const VM_MTU = process.env.VM_MTU
 if (!Number.isInteger(VM_MTU) || VM_MTU < 576 || VM_MTU > 65535) {
   throw new RangeError("VM_MTU must be an integer from 576 through 65535");
 }
+// Enabling peer IPv6 requires both explicit VM permission and a peer manifest.
+let ipv6;
+if (process.env.IPV6_PEERS) {
+  if (process.env.ENABLE_VM_TO_VM !== "true") throw new Error("IPV6_PEERS requires ENABLE_VM_TO_VM=true");
+  const { IPv6Switch } = require("./ipv6_switch");
+  let manifest;
+  try { manifest = JSON.parse(process.env.IPV6_PEERS); }
+  catch { throw new Error("Invalid IPV6_PEERS JSON"); } // Do not print tokens.
+  ipv6 = new IPv6Switch(manifest, VM_MTU);
+}
+
 const TCP_MSS = VM_MTU - 40;
 const TCP_FALLBACK_MSS = 536;
 
@@ -1363,6 +1374,10 @@ class VMSession {
 
       const srcMAC = frame.slice(6, 12);
       const etherType = frame.readUInt16BE(12);
+      if (ipv6 && etherType === 0x86dd) {
+        ipv6.forward(this, frame);
+        return;
+      }
 
       // Store MAC address
       if (!this.vmMACBytes || !this.vmMACBytes.equals(srcMAC)) {
@@ -2667,6 +2682,10 @@ class VMSession {
 
 wss.on("connection", (ws, req) => {
   const clientIP = req.socket.remoteAddress;
+  // Also for clients that are refused below: they can still send until they are gone.
+  ws.on("error", (err) => {
+    console.error("⚠️ WebSocket error:", err.message);
+  });
   try {
     if (ws._socket && typeof ws._socket.setNoDelay === "function") {
       ws._socket.setNoDelay(true);
@@ -2688,10 +2707,15 @@ wss.on("connection", (ws, req) => {
     return;
   }
 
+  const session = new VMSession(ws, clientIP, req.socket);
+  if (ipv6 && !ipv6.attach(session, req.url)) {
+    session.close();
+    ws.close(1008, "Invalid or busy peer");
+    return;
+  }
   connectionsPerIP.set(clientIP, currentConnections + 1);
   console.log(`✅ New connection from ${clientIP}`);
 
-  const session = new VMSession(ws, clientIP, req.socket);
   const sessionId = crypto.randomUUID();
   session.sessionId = sessionId;
   activeSessions.set(sessionId, session);
@@ -2715,11 +2739,8 @@ wss.on("connection", (ws, req) => {
     console.log(`❌ Connection closed from ${clientIP}`);
 
     session.close();
+    ipv6?.detach(session);
     activeSessions.delete(sessionId);
-  });
-
-  ws.on("error", (err) => {
-    console.error("⚠️ WebSocket error:", err.message);
   });
 });
 

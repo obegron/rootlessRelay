@@ -31,9 +31,61 @@ These default values can be overridden by setting corresponding environment vari
 | `MAX_CONNECTIONS_PER_IP` | Maximum number of concurrent WebSocket connections from a single IP.   | `4`         |
 | `ENABLE_WSS`             | Use Secure WebSockets (WSS). Requires `cert.pem` and `key.pem`.        | `true`      |
 | `ENABLE_VM_TO_VM`        | Allow VMs on the same relay to communicate with each other.            | `true`      |
+| `IPV6_PEERS` | [Private IPv6 peer manifest](#private-ipv6-peers-experimental) (JSON). | disabled |
 | `HOST_PORTS`             | Services on this computer that VMs may reach at the gateway's address, as `gatewayPort:hostPort`, separated by commas. The relay connects to `127.0.0.1`. | none |
 | `EGRESS`                 | Limits which addresses VMs may reach. A comma-separated list of `public`, `lan`, IPv4 addresses or ranges, and host names, each with an optional `:port`. An empty value allows none. See [Limit outgoing connections](#limit-outgoing-connections). | no limits |
 | `LOG_LEVEL`              | Controls logging verbosity. `0` (Disabled), `1` (Debug), `2` (Trace). Debug logs every packet and costs significant throughput. | `0` (Disabled) |
+
+### Private IPv6 peers (experimental)
+
+A relay can carry IPv6 between a fixed set of VMs on one private link. Enable
+this only for machines that should see each other. Leave `IPV6_PEERS` unset
+for the original WebSocket and IPv4 behavior. An explicit `ENABLE_VM_TO_VM=true`
+is required alongside the manifest, even though IPv4 defaults to allowing peers.
+
+An embedding application can generate the environment and client URLs like this:
+
+```js
+const { randomBytes } = require("node:crypto");
+const peers = [1, 2].map(n => ({
+  token: randomBytes(32).toString("hex"),
+  mac: "02:00:00:00:77:0" + n,
+  address: "fd42:7464:6f63:0001:0000:0000:0000:000" + n,
+}));
+const env = {
+  ...process.env, ENABLE_VM_TO_VM: "true",
+  IPV6_PEERS: JSON.stringify({ peers, ports: ["tcp/179", "udp/5000"] }),
+};
+const urls = peers.map(p => "wss://localhost:8443/" + p.token);
+```
+
+Pass `env` to the relay child and give each emulator only its own URL.
+Tokens are bearer credentials. Regenerate them on startup, keep URLs out of
+logs, and use WSS outside a trusted loopback connection. Each token admits
+one connection at a time, including for IPv4. Use separate relays for separate
+segments. This check does not authenticate the admin or proxy servers.
+
+Supply 1–32 distinct locally administered unicast MACs, random 64-digit hex
+tokens and distinct fully expanded lowercase fd00::/8 addresses. Configure
+the corresponding MAC and static /64 on each guest, for example
+`ip -6 addr add fd42:7464:6f63:1::1/64 dev eth0`. Use EUI-64 link-local
+addresses. Only these two addresses per MAC are switched. A reconnect with
+the same token recovers its identity after the old socket closes.
+
+- The link permits neighbor solicitation/advertisement, unicast echo and
+  the listed TCP/UDP destination ports between **all** peers. Use `ports: []`
+  for ping only. Grant only intended services, especially with wildcard
+  listeners. Reply permissions are exact reverse tuples, limited to 4096,
+  expire 120 seconds after traffic to the granted port and clear on disconnect.
+  An unsolicited reverse TCP SYN is dropped. This is a packet filter, not
+  full TCP connection tracking.
+- Only NDP multicast is accepted, up to 64 frames per sender per second.
+  The relay skips receivers with at least 1 MiB queued. Set the same MTU on
+  all guests and the relay (minimum 1280). Oversize frames are dropped.
+- No router advertisements, arbitrary multicast, extension headers, fragments,
+  VLANs, transit prefixes, host/Internet IPv6, DNS changes, IPv6 port forwarding
+  or ICMPv6 errors. IPv4 rules, including `EGRESS`, are independent. This
+  feature does not isolate existing IPv4 peers from one another.
 
 ### Limit outgoing connections
 
