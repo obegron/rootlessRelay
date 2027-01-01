@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.6.11 — 2027-01-01
 
 ### Changed
 
@@ -9,7 +9,7 @@
 
 ### Security
 
-- A web page that a visitor of the relay's computer opened could change port forwards when it gave its
+- A web page opened on the relay's computer could change port forwards when the site gave its
   own name the address 127.0.0.1 (DNS rebinding). Requests from other web pages are refused now.
 
 ## 0.6.10 — 2026-12-30
