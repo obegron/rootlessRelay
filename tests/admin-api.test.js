@@ -5,6 +5,7 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const { spawn } = require("node:child_process");
+const http = require("node:http");
 const net = require("node:net");
 const dgram = require("node:dgram");
 const path = require("node:path");
@@ -23,7 +24,7 @@ function freeTcpPort() {
   });
 }
 
-async function startRelay() {
+async function startRelay(env = {}) {
   const adminPort = await freeTcpPort();
   const wsPort = await freeTcpPort();
   const child = spawn(process.execPath, [path.join(ROOT, "relay.js")], {
@@ -38,6 +39,7 @@ async function startRelay() {
       ADMIN_PORT: String(adminPort),
       PROXY_BIND_ADDRESS: HOST,
       PROXY_PORT: "0",
+      ...env,
     },
     stdio: ["ignore", "ignore", "pipe"],
   });
@@ -170,4 +172,34 @@ test("admin API binds port forwards before answering", { timeout: 20000 }, async
     assert.equal(retry.status, 201);
     await fetch(`${relay.base}/${retry.body.id}`, { method: "DELETE" });
   });
+});
+
+test("the admin interface refuses other web pages and unknown names", { timeout: 20000 }, async (t) => {
+  const relay = await startRelay({ ADMIN_ALLOWED_HOSTS: "relay.example, Other.example" });
+  t.after(() => relay.child.kill("SIGKILL"));
+  const { port } = new URL(relay.base);
+  const status = (headers, method = "GET", url = "/api/rules") => new Promise((resolve, reject) => {
+    const body = method === "POST" ? JSON.stringify({ ...RULE, protocols: ["tcp"], host_port: 0 }) : undefined;
+    http.request({ host: HOST, port, path: url, method, agent: false, headers: { ...(body && { "Content-Type": "application/json" }), ...headers } }, (res) => {
+      res.resume();
+      resolve(res.statusCode);
+    }).on("error", reject).end(body);
+  });
+  // A site whose name leads to 127.0.0.1
+  const rebound = { Host: `evil.example:${port}`, Origin: `http://evil.example:${port}` };
+  assert.equal(await status(rebound), 403);
+  assert.equal(await status(rebound, "POST"), 403);
+  assert.equal(await status({ Host: "evil.example" }, "GET", "/"), 403);
+  // Another site
+  assert.equal(await status({ Origin: "http://evil.example" }, "POST"), 403);
+  assert.equal(await status({ Origin: "null" }, "DELETE", "/api/rules/1"), 403);
+  assert.equal(await status({ "Sec-Fetch-Site": "cross-site" }), 403);
+  assert.deepEqual(await (await fetch(relay.base)).json(), []);
+
+  assert.equal(await status({}), 200);
+  for (const host of [`localhost:${port}`, `admin.localhost:${port}`, `[::1]:${port}`, "192.0.2.1", "relay.example", "other.example:443"]) assert.equal(await status({ Host: host }), 200, host);
+  // The admin page itself, also through a proxy that speaks HTTPS
+  assert.equal(await status({ Host: `localhost:${port}`, Origin: `http://localhost:${port}`, "Sec-Fetch-Site": "same-origin" }, "POST"), 201);
+  assert.equal(await status({ Host: "relay.example", Origin: "https://relay.example", "Sec-Fetch-Site": "same-origin" }), 200);
+  assert.equal(await status({ "Sec-Fetch-Site": "cross-site" }, "GET", "/"), 200, "a link to the page");
 });

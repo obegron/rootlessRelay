@@ -138,6 +138,7 @@ Without `EGRESS`, VMs can reach everything that this computer can. Examples:
 | `WS_BIND_ADDRESS`    | IP address for the WebSocket server to bind to.            | `0.0.0.0`                  |
 | `ADMIN_PORT`         | Port for the web-based admin interface.                    | `8001`                     |
 | `ADMIN_BIND_ADDRESS` | IP address for the admin interface to bind to.             | `127.0.0.1`                |
+| `ADMIN_ALLOWED_HOSTS` | Names, separated by commas, that the admin interface answers to besides `localhost` and addresses. `*` allows all. | (none) |
 | `PROXY_PORT`         | Port for the HTTP reverse proxy server.                    | `8080`                     |
 | `PROXY_BIND_ADDRESS` | IP address for the reverse proxy to bind to.               | `127.0.0.1`                |
 
@@ -225,6 +226,11 @@ The server will start, and you can see log output in your console.
 ### 4. Admin UI
 
 The project includes a simple web-based admin UI. By default, it's available at `http://localhost:8001`.
+
+It has no password. Requests from pages of other web sites are refused, also when a site gives
+its own name the address of this computer. So the admin UI and its API answer only to `localhost`, to
+addresses, and to the names in `ADMIN_ALLOWED_HOSTS`. Set that if you reach them by another name, for
+example behind a reverse proxy.
 
 ### 5. Admin API and embedding
 
