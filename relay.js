@@ -259,6 +259,11 @@ const ADMIN_PORT = process.env.ADMIN_PORT ? parseInt(process.env.ADMIN_PORT, 10)
 // ENV: ADMIN_BIND_ADDRESS
 const ADMIN_BIND_ADDRESS = process.env.ADMIN_BIND_ADDRESS || "127.0.0.1"; // Default to binding on localhost
 
+// ADMIN_ALLOWED_HOSTS: Names other than localhost that the admin interface answers to, separated by
+// commas, for example behind a reverse proxy. "*" allows every name.
+// ENV: ADMIN_ALLOWED_HOSTS
+const ADMIN_ALLOWED_HOSTS = (process.env.ADMIN_ALLOWED_HOSTS || "").split(",").map((name) => name.trim().toLowerCase()).filter(Boolean);
+
 // PROXY_PORT: The port for the HTTP reverse proxy server.
 // ENV: PROXY_PORT
 const PROXY_PORT = process.env.PROXY_PORT ? parseInt(process.env.PROXY_PORT, 10) : 8080;
@@ -3208,7 +3213,30 @@ function validateRule(input) {
   return "type must be \"port\" or \"http\"";
 }
 
+// A page of any web site can send requests to 127.0.0.1 from a visitor's browser. It cannot read
+// the answers, unless it gives its own name this address (DNS rebinding). Then it counts as the
+// same origin, and only the Host header still tells its name. So names have to be known here.
+function adminRefusal(req) {
+  const host = (req.headers.host || "").toLowerCase();
+  const name = host.replace(/:\d+$/, "").replace(/^\[|\]$/g, "");
+  const known = !name || net.isIP(name) || name === "localhost" || name.endsWith(".localhost") ||
+    name === ADMIN_BIND_ADDRESS.toLowerCase() || ADMIN_ALLOWED_HOSTS.includes(name) || ADMIN_ALLOWED_HOSTS.includes("*");
+  if (!known) return `The admin interface does not answer to the name ${name}. Use localhost or an address, or set ADMIN_ALLOWED_HOSTS`;
+  const site = req.headers["sec-fetch-site"];
+  const { origin } = req.headers;
+  // A link from another page to the admin page itself does no harm.
+  if (site === "cross-site" && req.url !== "/") return "Other web pages cannot use the admin interface";
+  if (origin !== undefined && origin.toLowerCase().replace(/^https?:\/\//, "") !== host) return "Other web pages cannot use the admin interface";
+  return undefined;
+}
+
 const adminServer = http.createServer((req, res) => {
+  const refusal = adminRefusal(req);
+  if (refusal) {
+    req.resume();
+    sendAdminError(res, 403, refusal);
+    return;
+  }
   if (req.url === "/") {
     fs.readFile(path.join(__dirname, "admin.html"), (err, data) => {
       if (err) {

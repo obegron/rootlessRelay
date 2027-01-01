@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- The admin interface answers only to `localhost`, to addresses, and to the names in the new setting
+  `ADMIN_ALLOWED_HOSTS`. If you reach it by another name, for example behind a reverse proxy, set it.
+
+### Security
+
+- A web page that a visitor of the relay's computer opened could change port forwards when it gave its
+  own name the address 127.0.0.1 (DNS rebinding). Requests from other web pages are refused now.
+
 ## 0.6.10 — 2026-12-30
 
 ### Added
